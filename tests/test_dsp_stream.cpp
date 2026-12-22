@@ -621,7 +621,8 @@ MYTEST_CASE(dsp_stream_invalid_args) {
     CHECK_ERR(my::dsp::Decimator::create(4, -1000.0));
 
     // ComplexMixer：负频率 / 负采样率 / 超奈奎斯特 / 非有限值
-    CHECK_ERR(my::dsp::ComplexMixer::create(-100.0, 1000.0));
+    CHECK(my::dsp::ComplexMixer::create(-100.0, 1000.0).ok());  // 负频率（上变频）允许
+    CHECK_ERR(my::dsp::ComplexMixer::create(-600.0, 1000.0));
     CHECK_ERR(my::dsp::ComplexMixer::create(100.0, -1000.0));
     CHECK_ERR(my::dsp::ComplexMixer::create(100.0, 0.0));
     CHECK_ERR(my::dsp::ComplexMixer::create(600.0, 1000.0));
@@ -642,4 +643,82 @@ MYTEST_CASE(dsp_stream_invalid_args) {
     my::dsp::Biquad bad;
     bad.b0 = std::numeric_limits<float>::infinity();
     CHECK_ERR(my::dsp::BiquadFilter::create(std::vector<Biquad>{bad}));
+}
+
+// -----------------------------------------------------------------------------
+//  0.1.10 P0：AGC 过冲与非有限输入契约
+// -----------------------------------------------------------------------------
+
+// 静音之后接满幅突发：旧实现 gain 已冲到 max_gain，突发第一个样本放大 64 倍
+// （实测过冲 35.6 dB）。标准语义 + max_output 限幅后，输出峰值不应超过 1.0。
+MYTEST_CASE(dsp_stream_agc_no_overshoot_on_burst) {
+    const double fs = 48000.0;
+    my::dsp::Agc agc;  // 默认 attack=1ms, release=200ms, max_output=1.0
+
+    Samples x(4800, 0.0f);  // 0.1 s 静音
+    const auto burst = sine(1000.0, fs, 480);  // 10 ms 满幅
+    x.insert(x.end(), burst.begin(), burst.end());
+
+    agc.process_inplace(x);
+    double peak = 0.0;
+    for (std::size_t i = 4800; i < x.size(); ++i) {
+        peak = std::max(peak, std::fabs(static_cast<double>(x[i])));
+    }
+    CHECK(peak <= 1.01);
+    CHECK(peak > 0.5);  // 确实放大了静音期攒下的增益，而不是整段没动
+
+    // 稳态仍然收敛到 target_rms（不能被限幅器带偏）
+    my::dsp::Agc steady;
+    Samples       y = sine(1000.0, fs, 48000, 0.5);
+    steady.process_inplace(y);
+    const double rms = rms_from(y, y.size() / 2);
+    CHECK_NEAR(rms, 0.2, 0.05);
+}
+
+// FIR/Biquad 的 process() 遇到 NaN/Inf 必须报错且不推进状态；
+// Biquad 的 process_inplace（void）则要复位状态，不能让 NaN 永久留在 z1/z2。
+MYTEST_CASE(dsp_stream_rejects_nonfinite_samples) {
+    const double fs = 1000.0;
+    CHECK_OK_VALUE(bq, my::dsp::biquad_design(my::dsp::BiquadType::Lowpass, 100.0, fs));
+    std::vector<Biquad> stages{bq};
+
+    CHECK_OK_MUTABLE(f1, my::dsp::BiquadFilter::create(stages));
+    CHECK_OK_MUTABLE(f2, my::dsp::BiquadFilter::create(stages));
+    const Samples warm = sine(50.0, fs, 200, 0.5);
+    CHECK_OK_VALUE(w1, f1.process(warm));
+    CHECK_OK_VALUE(w2, f2.process(warm));
+    CHECK_EQ(w1.size(), w2.size());
+
+    Samples bad = sine(50.0, fs, 100, 0.5);
+    bad[37]     = std::numeric_limits<float>::quiet_NaN();
+    CHECK_ERR(f1.process(bad));  // 报错，状态不推进
+    CHECK_OK_VALUE(after1, f1.process(warm));
+    CHECK_OK_VALUE(after2, f2.process(warm));
+    CHECK_EQ(after1.size(), after2.size());
+    for (std::size_t i = 0; i < after1.size(); ++i) {
+        CHECK_NEAR(after1[i], after2[i], 0.0);
+    }
+
+    // process_inplace：坏点输出 0、状态复位，后续样本正常且有限
+    CHECK_OK_MUTABLE(g, my::dsp::BiquadFilter::create(stages));
+    Samples block = sine(50.0, fs, 200, 0.5);
+    block[100]    = std::numeric_limits<float>::infinity();
+    g.process_inplace(block);
+    CHECK(std::isfinite(block[100]));
+    CHECK_NEAR(block[100], 0.0, 0.0);
+    for (float v : block) CHECK(std::isfinite(v));
+    CHECK(std::isfinite(g.process(block).value()[0]));
+
+    // FirFilter：同样"报错但不推进"
+    CHECK_OK_VALUE(lp, my::dsp::fir_lowpass(100.0, fs, 33));
+    CHECK_OK_MUTABLE(h1, my::dsp::FirFilter::create(lp));
+    CHECK_OK_MUTABLE(h2, my::dsp::FirFilter::create(lp));
+    CHECK_OK_VALUE(hw1, h1.process(warm));
+    CHECK_OK_VALUE(hw2, h2.process(warm));
+    CHECK_EQ(hw1.size(), hw2.size());
+    CHECK_ERR(h1.process(bad));
+    CHECK_OK_VALUE(ha1, h1.process(warm));
+    CHECK_OK_VALUE(ha2, h2.process(warm));
+    CHECK_EQ(ha1.size(), ha2.size());
+    for (std::size_t i = 0; i < ha1.size(); ++i) CHECK_NEAR(ha1[i], ha2[i], 0.0);
 }

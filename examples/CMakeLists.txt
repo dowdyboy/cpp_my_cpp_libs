@@ -73,6 +73,12 @@ if(TARGET mylib_log AND TARGET mylib_dsp)
         LINK mylib_dsp mylib_log)
 endif()
 
+if(TARGET mylib_dsp)
+    # 板上/本机 DSP 自检：生成 -> 加噪/频偏 -> 解调/识别 -> BER/相关
+    mylib_add_example(example_dsp_selftest SOURCES 17_dsp_selftest/main.cpp
+        LINK mylib_dsp)
+endif()
+
 if(TARGET mylib_log AND TARGET mylib_net)
     # TCP 回显 + UDP 往返 + 长度前缀分帧（回环，不需要外部网络）
     mylib_add_example(example_net SOURCES 10_net_demo/main.cpp

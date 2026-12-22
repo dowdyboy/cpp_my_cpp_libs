@@ -13,9 +13,16 @@
 | `config` | 12 |
 | `core` | 15 |
 | `crash` | 2 |
-| `cv` | 12 |
-| `dsp` | 52 |
-| `dsp_stream` | 11 |
+| `dsp` | 58 |
+| `dsp_complex` | 11 |
+| `dsp_design` | 12 |
+| `dsp_framing` | 12 |
+| `dsp_gen` | 9 |
+| `dsp_measure` | 8 |
+| `dsp_resample` | 7 |
+| `dsp_stream` | 13 |
+| `dsp_stream2` | 7 |
+| `dsp_wav` | 4 |
 | `framework` | 5 |
 | `gaps` | 12 |
 | `hash` | 9 |
@@ -34,7 +41,7 @@
 | `thread` | 19 |
 | `time` | 11 |
 
-合计：**398** 条（`mylib_tests --list` 的去重计数；CTest 另加 2 条守卫）。
+合计：**464** 条（`mylib_tests --list` 的去重计数；CTest 另加 2 条守卫）。
 
 可选用例：`cv`（12 条）只在 `MYLIB_ENABLE_CV=ON` 时注册；`ml` 在没有推理后端时
 会整组 SKIP，但条数不变。

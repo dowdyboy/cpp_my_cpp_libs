@@ -19,7 +19,7 @@
 //      welch/analyze/demod_* 违规时返回 Errc::InvalidArgument（消息带第一个非法样本下标）；
 //      detect_bursts 返回裸 vector，没有 Status 通道，违规时返回空表。
 //
-//  能力边界（v1，别指望它当 GNU Radio 用）：
+//  配套头文件：\n//    * stream.hpp   —— 流式对象 / STFT / 滚动 Welch / 突发跟踪 / process_into；\n//    * resample.hpp —— 有理数重采样（48k→44.1k 等）；\n//    * design.hpp   —— Kaiser FIR、Butterworth/Chebyshev 双二阶级联；\n//    * framing.hpp  —— 同步字/差分/CRC 分帧；\n//    * measure.hpp / gen.hpp —— EVM/SNR/CFO/THD 测量与测试信号生成；\n//    * wav.hpp      —— PCM16 WAV 读写。\n//\n//  能力边界（v1，别指望它当 GNU Radio 用）：
 //    * 已实现：频谱/PSD、CFAR 检测（CA/OS）、FIR/IIR 滤波、混频、抽取、突发检测、
 //      调制识别（规则分类器）、AM/FM/ASK/FSK/BPSK 解调；
 //    * **未实现**：QAM/OFDM、信道编码、载波+定时联合恢复的最优实现、
@@ -76,9 +76,31 @@ struct Spectrum {
 
 /// Welch 平均周期图。overlap ∈ [0,1)，nfft 建议取 2 的幂（pocketfft 会处理任意长度，
 /// 但非 2 幂明显慢）。
+/// **nfft 必须是偶数**：奇数 nfft 的顶 bin 不是 Nyquist，单边谱的 2 倍幅度定标
+/// 不成立（实测满幅单音少 6.02 dB），0.1.10 起直接返回 Errc::InvalidArgument。
 /// 输入 x 必须全部有限，否则返回 Errc::InvalidArgument（消息带第一个非法样本下标）。
 MYLIB_API Result<Spectrum> welch(const Samples& x, double sample_rate, std::size_t nfft,
                                  float overlap = 0.5f, Window window = Window::Hann);
+
+/// 复基带（IQ）的双边频谱：频率轴覆盖 -fs/2 ~ +fs/2，幅度仍按
+/// "满幅复指数 = 0 dB"标定（复信号没有实信号的负频率镜像，所以不乘 2）。
+struct ComplexSpectrum {
+    double             sample_rate = 0.0;
+    std::size_t        nfft        = 0;
+    std::vector<float> freq_hz;  ///< 双边频率轴，-fs/2 ~ +fs/2
+    std::vector<float> db;       ///< dBFS：满幅复指数 = 0 dB
+    float              noise_floor_db = -120.0f;
+    std::size_t        peak_bin  = 0;
+    double             peak_freq = 0.0;
+    float              peak_db   = -120.0f;
+
+    std::size_t size() const noexcept { return db.size(); }
+};
+
+/// 复基带 Welch 双边周期图。nfft 至少 16，建议偶数（不是硬性要求）。
+/// 输入 x 必须全部有限，否则返回 Errc::InvalidArgument。
+MYLIB_API Result<ComplexSpectrum> welch(const CSamples& x, double sample_rate, std::size_t nfft,
+                                        float overlap = 0.5f, Window window = Window::Hann);
 
 /// 一个谱峰。
 struct Peak {
@@ -110,8 +132,13 @@ struct Peak {
 MYLIB_API std::vector<Peak> find_peaks(const Spectrum& s, float min_prominence_db = 6.0f,
                                        double min_sep_hz = 0.0, std::size_t max_peaks = 8);
 
+/// 复基带双边谱版本：频率轴带符号，其余语义与实数版一致。
+MYLIB_API std::vector<Peak> find_peaks(const ComplexSpectrum& s, float min_prominence_db = 6.0f,
+                                       double min_sep_hz = 0.0, std::size_t max_peaks = 8);
+
 /// 信噪比粗估（dB）：最强峰功率 - 噪声底。信号本身弱于噪声底时返回 0。
 MYLIB_API float estimate_snr_db(const Spectrum& s);
+MYLIB_API float estimate_snr_db(const ComplexSpectrum& s);
 
 // -----------------------------------------------------------------------------
 //  CFAR 检测
@@ -150,6 +177,12 @@ MYLIB_API std::vector<Detection> ca_cfar(const Spectrum& s, const CfarOptions& o
 /// 输出与 CA 相同：相邻超门限 bin 合并，取其中最强的 bin。
 MYLIB_API std::vector<Detection> os_cfar(const Spectrum& s, const CfarOptions& opt = {});
 
+/// 复基带双边谱的 CA/OS-CFAR（参考窗跨负频率与正频率，语义相同）。
+MYLIB_API std::vector<Detection> ca_cfar(const ComplexSpectrum& s,
+                                         const CfarOptions& opt = {});
+MYLIB_API std::vector<Detection> os_cfar(const ComplexSpectrum& s,
+                                         const CfarOptions& opt = {});
+
 /// CA-CFAR 的门限系数（线性域）：alpha = N * (pfa^(-1/N) - 1)，N = 2*train_cells。
 /// 暴露出来是为了让调用方/测试能直接核这条公式。参数非法时返回 0。
 MYLIB_API double cfar_ca_alpha(std::size_t train_cells, double pfa);
@@ -174,6 +207,10 @@ MYLIB_API Result<Fir> fir_bandpass(double low_hz, double high_hz, double sample_
 /// 卷积并按群延迟对齐（输出与输入等长、时间轴不偏）
 MYLIB_API Result<Samples> fir_apply(const Fir& fir, const Samples& x);
 
+/// 复数版本：同一个实数抽头分别作用于 I/Q，相位与群延迟保持一致。
+/// 这是 IQ 接收链（mix_down 之后）最常用的形态。
+MYLIB_API Result<CSamples> fir_apply(const Fir& fir, const CSamples& x);
+
 /// RBJ 双二阶（IIR）。q 越大越窄；Notch 用 q 控制陷波宽度。
 enum class BiquadType { Lowpass, Highpass, Bandpass, Notch };
 struct Biquad {
@@ -197,6 +234,9 @@ MYLIB_API Result<CSamples> mix_down(const CSamples& x, double freq_hz, double sa
 /// 整数倍抽取（先低通防混叠）。factor = 1 时原样返回。
 MYLIB_API Result<Samples> decimate(const Samples& x, int factor, double sample_rate);
 
+/// 复数版本：低通同时作用于 I/Q，再按整数倍抽取。
+MYLIB_API Result<CSamples> decimate(const CSamples& x, int factor, double sample_rate);
+
 // =============================================================================
 //  检测
 // =============================================================================
@@ -215,6 +255,11 @@ struct Burst {
 /// （而不是让 NaN 参与前缀和/分位数算出成百上千个假突发）；正常参数错误也返回空表。
 MYLIB_API std::vector<Burst> detect_bursts(const Samples& x, std::size_t window,
                                            float threshold_db = 10.0f, std::size_t min_len = 0);
+
+/// 复基带版本：按 |x[n]| 做检测，返回的下标是复样本下标。
+MYLIB_API std::vector<Burst> detect_bursts(const CSamples& x, std::size_t window,
+                                           float threshold_db = 10.0f,
+                                           std::size_t min_len = 0);
 
 // =============================================================================
 //  特征 / 识别
@@ -237,10 +282,18 @@ struct Features {
     double inst_freq_quiet   = 0.0;  ///< 瞬时频率接近 0 的样本比例：PSK 高（多数时间相位不变），FM 低
     double spectral_flatness = 0.0;  ///< 谱平坦度：噪声接近 1，单音接近 0
     double spectral_symmetry = 0.0;  ///< 谱关于峰对称性 [0,1]
+    /// 峰值功率 / 单边谱总功率 [0,1]：CW 约 0.55~0.70，FM/FSK/PSK 明显更低。
+    /// 这个量与采样率无关（功率比值），用来替代"瞬时频率固定 Hz 门限"判 CW/FM
+    /// —— 固定 Hz 门限会让同一 CW 在 48k/192k 被判成 FM（见 docs/08 §4）。
+    double spectral_concentration = 0.0;
 };
 
 /// 输入 x 必须全部有限，否则返回 Errc::InvalidArgument（消息带第一个非法样本下标）。
 MYLIB_API Result<Features> analyze(const Samples& x, double sample_rate);
+
+/// 复基带版本：直接对 IQ 算包络/瞬时频率/双边谱特征，不需要先取实部。
+/// 中心频率是相对 0 Hz 的带符号偏移；其余语义与实数版一致。
+MYLIB_API Result<Features> analyze(const CSamples& x, double sample_rate);
 
 enum class Modulation { Unknown, Noise, CW, AM, ASK, FM, FSK, PSK };
 MYLIB_API const char* modulation_name(Modulation m) noexcept;
@@ -262,11 +315,14 @@ MYLIB_API Classification classify(const Features& f);
 /// 共同前置条件：输入样本必须全部有限，否则返回 Errc::InvalidArgument
 /// （消息带第一个非法样本下标）。NaN/Inf 会污染滤波器状态，且不会自行恢复。
 ///
-/// AM：包络检波 + 去直流 + 低通（audio_cutoff_hz 必须 < fs/2；0 表示 fs/200，负数报错）
+/// AM：包络检波 + 去直流 + 低通（audio_cutoff_hz 必须 < fs/2；0 表示 min(fs/8, 4 kHz)，
+/// 负数报错）。0.1.10 起默认值从 fs/200 改成 min(fs/8, 4 kHz)：fs/200 在 4 kHz 采样下
+/// 只有 20 Hz，会把 50 Hz 调制移相到反相（实测相关 -0.824）。
 MYLIB_API Result<Samples> demod_am(const Samples& x, double sample_rate,
                                    double audio_cutoff_hz = 0.0);
 
-/// FM：正交鉴频（瞬时频率）+ 去直流 + 低通（audio_cutoff_hz 必须 < fs/2；0 表示 fs/200）
+/// FM：正交鉴频（瞬时频率）+ 去直流 + 低通（audio_cutoff_hz 必须 < fs/2；
+/// 0 表示 min(fs/8, 4 kHz)）
 MYLIB_API Result<Samples> demod_fm(const Samples& x, double sample_rate,
                                    double audio_cutoff_hz = 0.0);
 
@@ -275,13 +331,17 @@ MYLIB_API Result<std::vector<std::uint8_t>> demod_ask(const Samples& x, double s
                                                       double symbol_rate,
                                                       float  threshold = -1.0f);
 
-/// 2-FSK：鉴频 -> 符号周期积分 -> 判 mark（1）/ space（0）
+/// 2-FSK：鉴频 -> 符号周期积分 -> 判 mark（1）/ space（0）。
+/// 前置条件：`0 < space_hz < mark_hz < fs/2` 且都是有限值；不满足返回
+/// Errc::InvalidArgument（旧实现会静默输出 BER≈0.5 的比特）。
 MYLIB_API Result<std::vector<std::uint8_t>> demod_fsk(const Samples& x, double sample_rate,
                                                       double symbol_rate, double mark_hz,
                                                       double space_hz);
 
 /// BPSK：平方环估载波频偏 -> 去旋转 -> 符号定时搜索 -> 判决。
 /// 输入是**复基带**（已下变频到 0 附近，允许有频偏，但不能还是射频采样）。
+/// 平方环只能测 |2*CFO|，**适用前提是 |CFO| 明显小于 fs/4**（0.1.10 起在
+/// |CFO| ≈ fs/4 的模糊区返回 Errc::OutOfRange，而不是静默给错比特）。
 /// 存在 π 的相位模糊（BPSK 的固有性质），需要前导码/差分编码来定相。
 MYLIB_API Result<std::vector<std::uint8_t>> demod_bpsk(const CSamples& x, double sample_rate,
                                                        double symbol_rate);

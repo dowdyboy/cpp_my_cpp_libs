@@ -10,13 +10,21 @@ namespace {
 
 using detail::kTwoPi;
 
+/// FIR 抽头数上限：1M 抽头约 4 MB 系数，已经远超本库的使用场景；
+/// 设上限是为了让"误传一个巨大 num_taps"变成 Status 而不是 bad_alloc。
+constexpr std::size_t kMaxTaps = std::size_t(1) << 20;
+
+/// 抽取倍数上限：16*factor+1 的抽头数要能放进 size_t，且不要因为
+/// 一个手滑的 factor 直接分配几百 MB。
+constexpr int kMaxDecimate = 1 << 16;
+
 double sinc(double x) {
     if (std::fabs(x) < 1e-12) return 1.0;
     const double pix = kTwoPi / 2.0 * x;  // pi * x
     return std::sin(pix) / pix;
 }
 
-bool valid_taps(std::size_t n) { return n >= 3 && (n % 2) == 1; }
+bool valid_taps(std::size_t n) { return n >= 3 && (n % 2) == 1 && n <= kMaxTaps; }
 
 /// 归一化：让 FIR 在指定频率处的幅度响应为 1
 void normalize_at(Fir& fir, double freq_norm) {
@@ -115,6 +123,32 @@ Result<Samples> fir_apply(const Fir& fir, const Samples& x) {
             }
         }
         y[i] = static_cast<float>(acc);
+    }
+    return y;
+}
+
+Result<CSamples> fir_apply(const Fir& fir, const CSamples& x) {
+    if (fir.taps.empty()) return Status(Errc::InvalidArgument, "FIR 抽头为空");
+    if (x.empty()) return Status(Errc::InvalidArgument, "输入为空");
+
+    const std::size_t m     = fir.taps.size();
+    const std::size_t delay = fir.delay();
+    const std::size_t n     = x.size();
+    CSamples          y(n);
+
+    // 同一个实数抽头作用于 I/Q；相位与群延迟天然一致。
+    for (std::size_t i = 0; i < n; ++i) {
+        double acc_re = 0.0, acc_im = 0.0;
+        for (std::size_t j = 0; j < m; ++j) {
+            const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i + delay) -
+                                       static_cast<std::ptrdiff_t>(j);
+            if (idx >= 0 && idx < static_cast<std::ptrdiff_t>(n)) {
+                const Complex v = x[static_cast<std::size_t>(idx)];
+                acc_re += static_cast<double>(fir.taps[j]) * v.real();
+                acc_im += static_cast<double>(fir.taps[j]) * v.imag();
+            }
+        }
+        y[i] = Complex(static_cast<float>(acc_re), static_cast<float>(acc_im));
     }
     return y;
 }
@@ -243,21 +277,84 @@ Result<CSamples> mix_down(const CSamples& x, double freq_hz, double sample_rate)
 Result<Samples> decimate(const Samples& x, int factor, double sample_rate) {
     if (x.empty()) return Status(Errc::InvalidArgument, "输入为空");
     if (factor < 1) return Status(Errc::InvalidArgument, "factor 必须 >= 1");
+    if (sample_rate <= 0.0) return Status(Errc::InvalidArgument, "采样率必须为正");
+    if (factor > kMaxDecimate) {
+        return Status(Errc::OutOfRange,
+                      "抽取倍数过大（上限 " + std::to_string(kMaxDecimate) + "）");
+    }
     if (factor == 1) return x;
 
     const double new_nyquist = sample_rate / (2.0 * static_cast<double>(factor));
-    // 抗混叠低通放在新奈奎斯特的 90% 处，留点过渡带
-    auto lp = fir_lowpass(0.9 * new_nyquist, sample_rate,
-                          static_cast<std::size_t>(16 * factor + 1), Window::Hamming);
+    // 抗混叠低通放在新奈奎斯特的 90% 处，留点过渡带。
+    // 抽头数用 size_t 算：原来的 16 * factor + 1 在 int 里算，factor > 1.3e8 有符号溢出（UB）。
+    const std::size_t num_taps =
+        static_cast<std::size_t>(16) * static_cast<std::size_t>(factor) + 1;
+    auto lp = fir_lowpass(0.9 * new_nyquist, sample_rate, num_taps, Window::Hamming);
     if (!lp) return lp.status();
 
-    auto filtered = fir_apply(lp.value(), x);
-    if (!filtered) return filtered.status();
+    // 只算抽取点：fir_apply + 每 factor 取一个要做 N*M 次乘加；
+    // 这里直接算 m*factor 处的卷积，复杂度降到 (N/factor)*M ≈ N*16。
+    // 求和顺序与 fir_apply 的 j 升序一致，所以数值逐位相同（流式 Decimator 也依赖这点）。
+    const Fir&        fir = lp.value();
+    const std::size_t m_taps = fir.taps.size();
+    const std::size_t delay  = fir.delay();
+    const std::size_t f      = static_cast<std::size_t>(factor);
+    const std::size_t n      = x.size();
+    const std::size_t nout   = (n + f - 1) / f;
 
-    Samples out;
-    out.reserve(filtered.value().size() / static_cast<std::size_t>(factor) + 1);
-    for (std::size_t i = 0; i < filtered.value().size(); i += static_cast<std::size_t>(factor)) {
-        out.push_back(filtered.value()[i]);
+    Samples out(nout);
+    for (std::size_t k = 0; k < nout; ++k) {
+        const std::size_t i   = k * f;
+        double            acc = 0.0;
+        for (std::size_t j = 0; j < m_taps; ++j) {
+            const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i + delay) -
+                                       static_cast<std::ptrdiff_t>(j);
+            if (idx >= 0 && idx < static_cast<std::ptrdiff_t>(n)) {
+                acc += static_cast<double>(fir.taps[j]) * x[static_cast<std::size_t>(idx)];
+            }
+        }
+        out[k] = static_cast<float>(acc);
+    }
+    return out;
+}
+
+Result<CSamples> decimate(const CSamples& x, int factor, double sample_rate) {
+    if (x.empty()) return Status(Errc::InvalidArgument, "输入为空");
+    if (factor < 1) return Status(Errc::InvalidArgument, "factor 必须 >= 1");
+    if (sample_rate <= 0.0) return Status(Errc::InvalidArgument, "采样率必须为正");
+    if (factor > kMaxDecimate) {
+        return Status(Errc::OutOfRange,
+                      "抽取倍数过大（上限 " + std::to_string(kMaxDecimate) + "）");
+    }
+    if (factor == 1) return x;
+
+    const double new_nyquist = sample_rate / (2.0 * static_cast<double>(factor));
+    const std::size_t num_taps =
+        static_cast<std::size_t>(16) * static_cast<std::size_t>(factor) + 1;
+    auto lp = fir_lowpass(0.9 * new_nyquist, sample_rate, num_taps, Window::Hamming);
+    if (!lp) return lp.status();
+
+    const Fir&        fir    = lp.value();
+    const std::size_t m_taps = fir.taps.size();
+    const std::size_t delay  = fir.delay();
+    const std::size_t f      = static_cast<std::size_t>(factor);
+    const std::size_t n      = x.size();
+    const std::size_t nout   = (n + f - 1) / f;
+
+    CSamples out(nout);
+    for (std::size_t k = 0; k < nout; ++k) {
+        const std::size_t i = k * f;
+        double            acc_re = 0.0, acc_im = 0.0;
+        for (std::size_t j = 0; j < m_taps; ++j) {
+            const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i + delay) -
+                                       static_cast<std::ptrdiff_t>(j);
+            if (idx >= 0 && idx < static_cast<std::ptrdiff_t>(n)) {
+                const Complex v = x[static_cast<std::size_t>(idx)];
+                acc_re += static_cast<double>(fir.taps[j]) * v.real();
+                acc_im += static_cast<double>(fir.taps[j]) * v.imag();
+            }
+        }
+        out[k] = Complex(static_cast<float>(acc_re), static_cast<float>(acc_im));
     }
     return out;
 }

@@ -30,3 +30,7 @@ endfunction()
 if(TARGET mylib_infer)
     mylib_add_tool(model_inspect SOURCES model_inspect/main.cpp LINK mylib_infer)
 endif()
+
+if(TARGET mylib_dsp)
+    mylib_add_tool(dsp_lab SOURCES dsp_lab/main.cpp LINK mylib_dsp)
+endif()

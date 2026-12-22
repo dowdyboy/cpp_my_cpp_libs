@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <utility>
 
 #include "common.hpp"
 
@@ -18,6 +19,16 @@ Status check_finite(const Samples& x) {
         if (!std::isfinite(x[i])) {
             return Status(Errc::InvalidArgument,
                           "输入包含 NaN/Inf（第 " + std::to_string(i) + " 个样本）");
+        }
+    }
+    return Ok();
+}
+
+Status check_finite(const CSamples& x) {
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (!std::isfinite(x[i].real()) || !std::isfinite(x[i].imag())) {
+            return Status(Errc::InvalidArgument,
+                          "输入包含 NaN/Inf（第 " + std::to_string(i) + " 个复样本）");
         }
     }
     return Ok();
@@ -70,6 +81,10 @@ std::vector<Burst> detect_bursts(const Samples& x, std::size_t window, float thr
     // 裸 vector 返回类型没有 Status 通道（改签名会破坏 API）：非有限输入直接返回空表，
     // 避免 NaN 参与前缀和/分位数后产出成百上千个假突发。头文件已写明该前置条件。
     if (!check_finite(x)) return out;
+    // 前缀和 + 滑窗 RMS + 边界细化各一块 O(N) 缓冲；8M 点约 100 MB 量级，
+    // 再大请先分帧（流式版 BurstTracker 就是为这个场景准备的）。
+    constexpr std::size_t kMaxBurstSamples = std::size_t(1) << 23;
+    if (x.size() > kMaxBurstSamples) return out;
     if (x.empty() || window == 0 || x.size() < window) return out;
 
     // 前缀和 -> 滑窗 RMS，O(N)
@@ -163,6 +178,13 @@ std::vector<Burst> detect_bursts(const Samples& x, std::size_t window, float thr
     return out;
 }
 
+std::vector<Burst> detect_bursts(const CSamples& x, std::size_t window, float threshold_db,
+                                 std::size_t min_len) {
+    Samples mag(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) mag[i] = std::abs(x[i]);
+    return detect_bursts(mag, window, threshold_db, min_len);
+}
+
 // -----------------------------------------------------------------------------
 //  CFAR 检测
 // -----------------------------------------------------------------------------
@@ -185,7 +207,8 @@ double db_to_power(float db) {
 /// 两端各 half = guard_cells + train_cells 个 bin 没有完整参考窗，直接不参与检测
 /// （docs/08 §11 写明了这条约定）。参考窗最多 2*train_cells 个 float，
 /// 整帧复用同一块，不在循环里分配。
-std::vector<Detection> cfar_scan(const Spectrum& s, const CfarOptions& opt, bool ordered) {
+template <class Spec>
+std::vector<Detection> cfar_scan(const Spec& s, const CfarOptions& opt, bool ordered) {
     std::vector<Detection> out;
     const std::size_t      n = s.db.size();
     if (n == 0 || n != s.freq_hz.size()) return out;
@@ -268,12 +291,27 @@ std::vector<Detection> os_cfar(const Spectrum& s, const CfarOptions& opt) {
     return cfar_scan(s, opt, /*ordered=*/true);
 }
 
+std::vector<Detection> ca_cfar(const ComplexSpectrum& s, const CfarOptions& opt) {
+    return cfar_scan(s, opt, /*ordered=*/false);
+}
+
+std::vector<Detection> os_cfar(const ComplexSpectrum& s, const CfarOptions& opt) {
+    return cfar_scan(s, opt, /*ordered=*/true);
+}
+
 // -----------------------------------------------------------------------------
 //  特征
 // -----------------------------------------------------------------------------
 Result<Features> analyze(const Samples& x, double sample_rate) {
     if (auto st = check_finite(x); !st) return st;
     if (x.size() < 64) return Status(Errc::InvalidArgument, "至少需要 64 个样本");
+    // 解析信号走 next_pow2(n) 的 FFT；4M 点已经 ~32 MB/块，再大就不是"板端
+    // 特征分析"而是离线批处理了。显式拒绝比 bad_alloc 穿出 Result 好定位。
+    constexpr std::size_t kMaxAnalyzeSamples = std::size_t(1) << 22;
+    if (x.size() > kMaxAnalyzeSamples) {
+        return Status(Errc::OutOfRange,
+                      "analyze 输入过长（上限 " + std::to_string(kMaxAnalyzeSamples) + " 个样本）");
+    }
     if (sample_rate <= 0.0) return Status(Errc::InvalidArgument, "采样率必须为正");
 
     std::size_t nfft = detail::next_pow2(x.size() / 4);
@@ -303,6 +341,11 @@ Result<Features> analyze(const Samples& x, double sample_rate) {
         double centroid = 0.0;
         for (std::size_t k = 0; k < s.db.size(); ++k) centroid += s.freq_hz[k] * power[k];
         f.center_freq_hz = centroid / total;
+
+        // 峰值功率占总功率的比例：CW 的能量几乎全在一个 bin 里；FM/FSK/PSK
+        // 把能量摊到旁瓣，比例明显低。它是功率比值，不随 fs 漂移。
+        f.spectral_concentration =
+            std::clamp(power[s.peak_bin] / total, 0.0, 1.0);
     }
 
     // -3 dB 带宽：从峰往两边走
@@ -377,7 +420,8 @@ Result<Features> analyze(const Samples& x, double sample_rate) {
     {
         // 瞬时频率对噪声非常敏感（相位求导会放大白噪声），
         // 先做 5 点滑动平均再统计，否则 40 dB SNR 的纯 CW 都会被算成"有频率调制"。
-        Samples v = df.value();
+        // 用 move 而不是拷贝：这里已经把瞬时频率的所有权接过来，后面不再需要 df。
+        Samples v = std::move(df.value());
         if (v.size() > 16) {
             Samples sm(v.size());
             constexpr int kHalf = 2;
@@ -407,16 +451,168 @@ Result<Features> analyze(const Samples& x, double sample_rate) {
 
             // "接近 0" 的判据用 std 而不是 max：瞬时频率的重尾让 max 被噪声尖峰
             // 支配，PSK（多数时间相位不变 + 少数跳变）才能和 FM（连续调制）分开。
+            // 偏差直接写回 v 的 [begin,end)，不再为它分配一块 dev。
             const float quiet_thr = static_cast<float>(0.25 * f.inst_freq_std);
-            std::vector<float> dev(end - begin);
-            std::size_t        quiet = 0;
+            std::size_t quiet     = 0;
             for (std::size_t i = begin; i < end; ++i) {
                 const float d = static_cast<float>(static_cast<double>(v[i]) - mean);
-                dev[i - begin] = d;
+                v[i]          = d;
                 if (std::fabs(d) < quiet_thr) ++quiet;
             }
-            f.inst_freq_quiet = static_cast<double>(quiet) / static_cast<double>(dev.size());
-            f.inst_freq_two_level = detail::two_level_ratio(dev.data(), dev.size());
+            f.inst_freq_quiet = static_cast<double>(quiet) / static_cast<double>(end - begin);
+            f.inst_freq_two_level = detail::two_level_ratio(v.data() + begin, end - begin);
+        }
+    }
+
+    return f;
+}
+
+// -----------------------------------------------------------------------------
+//  复基带特征
+// -----------------------------------------------------------------------------
+Result<Features> analyze(const CSamples& x, double sample_rate) {
+    if (auto st = check_finite(x); !st) return st;
+    if (x.size() < 64) return Status(Errc::InvalidArgument, "至少需要 64 个样本");
+    constexpr std::size_t kMaxAnalyzeSamples = std::size_t(1) << 22;
+    if (x.size() > kMaxAnalyzeSamples) {
+        return Status(Errc::OutOfRange,
+                      "analyze 输入过长（上限 " + std::to_string(kMaxAnalyzeSamples) +
+                          " 个复样本）");
+    }
+    if (sample_rate <= 0.0) return Status(Errc::InvalidArgument, "采样率必须为正");
+
+    std::size_t nfft = detail::next_pow2(x.size() / 4);
+    nfft             = std::clamp<std::size_t>(nfft, 64, 2048);
+    if (nfft > x.size()) nfft = detail::next_pow2(x.size());
+    if (nfft > x.size()) return Status(Errc::InvalidArgument, "信号太短");
+
+    auto spec = welch(x, sample_rate, nfft, 0.5f, Window::Hann);
+    if (!spec) return spec.status();
+    const ComplexSpectrum& s = spec.value();
+
+    Features f;
+    f.sample_rate_hz = sample_rate;
+    f.snr_db         = estimate_snr_db(s);
+
+    std::vector<double> power(s.db.size());
+    double              total = 0.0;
+    for (std::size_t k = 0; k < s.db.size(); ++k) {
+        power[k] = std::pow(10.0, static_cast<double>(s.db[k]) / 10.0);
+        total += power[k];
+    }
+    if (total > 0.0) {
+        double centroid = 0.0;
+        for (std::size_t k = 0; k < s.db.size(); ++k) centroid += s.freq_hz[k] * power[k];
+        f.center_freq_hz = centroid / total;
+        f.spectral_concentration = std::clamp(power[s.peak_bin] / total, 0.0, 1.0);
+    }
+
+    {
+        const float target = s.peak_db - 3.0f;
+        std::size_t lo     = s.peak_bin;
+        std::size_t hi     = s.peak_bin;
+        while (lo > 0 && s.db[lo] > target) --lo;
+        while (hi + 1 < s.db.size() && s.db[hi] > target) ++hi;
+        f.bandwidth_hz = static_cast<double>(s.freq_hz[hi] - s.freq_hz[lo]);
+    }
+
+    {
+        double      log_sum = 0.0;
+        double      sum     = 0.0;
+        std::size_t n       = 0;
+        for (std::size_t k = 1; k + 1 < power.size(); ++k) {
+            const double p = std::max(power[k], 1e-20);
+            log_sum += std::log(p);
+            sum += p;
+            ++n;
+        }
+        if (n > 0 && sum > 0.0) {
+            f.spectral_flatness = std::exp(log_sum / static_cast<double>(n)) /
+                                  (sum / static_cast<double>(n));
+        }
+    }
+
+    {
+        const std::size_t pk   = s.peak_bin;
+        const std::size_t span = std::min(pk, s.db.size() - 1 - pk);
+        double            num = 0.0, den = 0.0;
+        for (std::size_t k = 1; k <= span; ++k) {
+            const double a = std::max(power[pk - k], 1e-20);
+            const double b = std::max(power[pk + k], 1e-20);
+            num += std::min(a, b);
+            den += std::max(a, b);
+        }
+        f.spectral_symmetry = (den > 0.0) ? num / den : 0.0;
+    }
+
+    std::vector<float> envelope(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) envelope[i] = std::abs(x[i]);
+    const Stats env = trimmed_stats(envelope);
+    if (env.mean > 1e-9) f.envelope_cv = env.std / env.mean;
+    {
+        const std::size_t margin = envelope.size() / 10;
+        const std::size_t begin  = margin;
+        const std::size_t end    = envelope.size() - margin;
+        const double      thr    = 0.25 * env.max;
+        if (end > begin && thr > 0.0) {
+            std::size_t low = 0;
+            for (std::size_t i = begin; i < end; ++i) {
+                if (envelope[i] < thr) ++low;
+            }
+            f.envelope_low_frac = static_cast<double>(low) / static_cast<double>(end - begin);
+        }
+    }
+
+    // 复基带已经是解析信号：相位差分直接就是瞬时频率，不需要再做 Hilbert。
+    Samples phase(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) phase[i] = std::arg(x[i]);
+    detail::unwrap_phase(phase);
+    Samples df(phase.size() - 1);
+    double  mean = 0.0;
+    for (std::size_t i = 1; i < phase.size(); ++i) {
+        df[i - 1] = phase[i] - phase[i - 1];
+        mean += df[i - 1];
+    }
+    if (!df.empty()) {
+        mean /= static_cast<double>(df.size());
+        for (auto& v : df) v -= static_cast<float>(mean);
+    }
+    if (df.size() > 16) {
+        Samples sm(df.size());
+        constexpr int kHalf = 2;
+        for (std::size_t i = 0; i < df.size(); ++i) {
+            const std::size_t lo =
+                (i >= static_cast<std::size_t>(kHalf)) ? i - kHalf : 0;
+            const std::size_t hi =
+                std::min(df.size() - 1, i + static_cast<std::size_t>(kHalf));
+            double acc = 0.0;
+            for (std::size_t j = lo; j <= hi; ++j) acc += df[j];
+            sm[i] = static_cast<float>(acc / static_cast<double>(hi - lo + 1));
+        }
+        df.swap(sm);
+    }
+    {
+        const std::size_t margin = df.size() / 10;
+        const std::size_t begin  = margin;
+        const std::size_t end    = df.size() - margin;
+        if (end > begin + 1) {
+            double m = 0.0, var = 0.0;
+            for (std::size_t i = begin; i < end; ++i) m += df[i];
+            m /= static_cast<double>(end - begin);
+            for (std::size_t i = begin; i < end; ++i) {
+                const double d = static_cast<double>(df[i]) - m;
+                var += d * d;
+            }
+            f.inst_freq_std = std::sqrt(var / static_cast<double>(end - begin));
+            const float quiet_thr = static_cast<float>(0.25 * f.inst_freq_std);
+            std::size_t quiet     = 0;
+            for (std::size_t i = begin; i < end; ++i) {
+                const float d = static_cast<float>(static_cast<double>(df[i]) - m);
+                df[i]         = d;
+                if (std::fabs(d) < quiet_thr) ++quiet;
+            }
+            f.inst_freq_quiet = static_cast<double>(quiet) / static_cast<double>(end - begin);
+            f.inst_freq_two_level = detail::two_level_ratio(df.data() + begin, end - begin);
         }
     }
 
@@ -458,8 +654,19 @@ Classification classify(const Features& f) {
     // 兼容 0.1.9 及之前的标定（0.02 rad/sample @ 8k ≈ 25.5 Hz）。
     const double fs = (f.sample_rate_hz > 0.0) ? f.sample_rate_hz : 8000.0;
     const double inst_std_hz = f.inst_freq_std * fs / (2.0 * detail::kPi);
-    constexpr double kCwStdHz = 30.0;  // 干净 CW 的瞬时频率抖动上限
-    constexpr double kFmScaleHz = 60.0;
+    constexpr double kCwStdHz    = 30.0;  // 手工构造 Features 时的旧判据
+    constexpr double kFmScaleHz  = 60.0;
+    // CW/FM 的判据用"峰值功率占比"而不是"瞬时频率 Hz 门限"：
+    // 同一个 CW 在 20 dB SNR 下，8k 的 inst_std_hz=26、48k=147、192k=605，
+    // 固定 30 Hz 会让 48k/192k 判成 FM（实测置信度还是 1.00）。
+    // 峰值功率占比是功率比值，不随 fs 漂移（CW≈0.57~0.67，FM≈0.18~0.22）。
+    constexpr double kCwConcentration = 0.45;
+    // 手工构造 Features（测试/外部调用）不填 concentration 时保持旧行为。
+    const bool has_concentration = f.spectral_concentration > 0.0;
+    const bool cw_like =
+        has_concentration
+            ? (f.spectral_concentration >= kCwConcentration && f.inst_freq_quiet < 0.50)
+            : (inst_std_hz < kCwStdHz);
 
     // 判决树（阈值都是在合成信号上标定的，见 tests/test_dsp.cpp）。
     // 顺序有意义：噪声 -> 单音 -> 调幅 -> 调频/FSK -> PSK -> 兜底。
@@ -469,9 +676,11 @@ Classification classify(const Features& f) {
         return c;
     }
 
-    if (f.envelope_cv < 0.15 && inst_std_hz < kCwStdHz) {
+    if (f.envelope_cv < 0.15 && cw_like) {
         c.modulation = Modulation::CW;
-        c.confidence = margin_confidence(inst_std_hz, kCwStdHz, kCwStdHz);
+        c.confidence = has_concentration
+                           ? margin_confidence(f.spectral_concentration, kCwConcentration, 0.25)
+                           : margin_confidence(inst_std_hz, kCwStdHz, kCwStdHz);
         return c;
     }
 

@@ -567,7 +567,14 @@ auto out  = session->run_single_f32(prep.value().tensor, prep.value().shape);
 ## 8. dsp —— 信号处理（频谱/检测/识别/解调）
 
 ```cpp
-#include <my_cpp_libs/dsp/dsp.hpp>
+#include <my_cpp_libs/dsp/dsp.hpp>        // 频谱/滤波/检测/识别/解调
+#include <my_cpp_libs/dsp/stream.hpp>     // 流式对象 + STFT/滚动 Welch/突发跟踪
+#include <my_cpp_libs/dsp/resample.hpp>   // 有理数重采样
+#include <my_cpp_libs/dsp/design.hpp>     // 按指标设计 FIR/IIR
+#include <my_cpp_libs/dsp/framing.hpp>    // 同步字/差分/CRC 分帧
+#include <my_cpp_libs/dsp/measure.hpp>    // EVM/SNR/CFO/OBW/THD/SINAD
+#include <my_cpp_libs/dsp/gen.hpp>        // tone/mod_*/AWGN/CFO
+#include <my_cpp_libs/dsp/wav.hpp>        // PCM16 WAV 读写
 ```
 
 > 只依赖 pocketfft（单头文件），板端可编；可进 `-fno-exceptions` 子集。
@@ -584,7 +591,7 @@ auto peaks = my::dsp::find_peaks(spec.value(), 8.0f, 100.0);
 auto bursts = my::dsp::detect_bursts(x, 128, 10.0f);
 for (const auto& b : bursts) {
     my::dsp::Samples seg(x.begin() + b.begin, x.begin() + b.end);
-    auto f = my::dsp::analyze(seg, 8000.0);       // 10 个可解释特征
+    auto f = my::dsp::analyze(seg, 8000.0);       // 11 个可解释特征（含 spectral_concentration）
     auto c = my::dsp::classify(f.value());        // CW/AM/ASK/FM/FSK/PSK/噪声
     my::log::info("{} @ {:.0f} Hz", my::dsp::modulation_name(c.modulation), f.value().center_freq_hz);
 }
@@ -593,20 +600,29 @@ for (const auto& b : bursts) {
 | 分组 | 接口 |
 |---|---|
 | 变换 | `make_window` / `fft` / `ifft` |
-| 频谱 | `welch` / `find_peaks` / `estimate_snr_db` |
-| 滤波 | `fir_lowpass` / `fir_highpass` / `fir_bandpass` / `fir_apply` / `biquad_design` / `biquad_apply` |
-| 混频抽取 | `mix_down`（实/复重载）/ `decimate` |
+| 频谱 | `welch`（实/复）/ `find_peaks` / `estimate_snr_db` |
+| CFAR | `ca_cfar` / `os_cfar` / `cfar_ca_alpha`（实/复谱） |
+| 滤波 | `fir_lowpass` / `fir_highpass` / `fir_bandpass` / `fir_apply`（实/复）/ `biquad_design` / `biquad_apply`；`fir_design` / `biquad_cascade`（按指标） |
+| 混频抽取 | `mix_down`（实/复重载）/ `decimate`（实/复）/ `resample` / `Resampler` |
 | 检测 | `detect_bursts`（边界已细化到 ±8 样本） |
 | 识别 | `analyze` / `classify` / `modulation_name` |
 | 解调 | `demod_am` / `demod_fm` / `demod_ask` / `demod_fsk` / `demod_bpsk` / `slice_bits` |
+| 复数基带 | `analyze` / `detect_bursts` / `welch` / `fir_apply` / `decimate` / `Agc` 的复重载；`ComplexFirFilter` |
+| 流式前端 | `Stft` / `RollingWelch` / `BurstTracker` / `process_into` |
+| 同步/分帧 | `find_sync_word` / `differential_decode` / `build_frame` / `FrameReader` |
+| 测量/生成 | `rms` / `evm_percent` / `snr_estimate_db` / `frequency_offset_hz` / `occupied_bandwidth_hz` / `thd_db` / `sinad_db`；`tone` / `mod_*` / `add_awgn` / `apply_cfo`；`read_wav_pcm16` / `write_wav_pcm16` |
 
-### 三条约定
+### 五条约定
 
 1. **采样率显式传入**，不做全局状态；所有频率参数都是 Hz。
 2. `classify()` 是**规则树**，输出带 `confidence`（边界裕量，不是概率）；
    特征在 `Features` 里全给了，想自己写判决直接用。
 3. 解调输入是**实采样**（AM/FM/ASK/FSK）或**复基带**（BPSK）；
-   RF 采样要先 `mix_down` 到基带附近。
+   RF 采样要先 `mix_down` 到基带附近。复数基带链路（滤波/抽取/AGC/谱/特征）
+   有专门的 `CSamples` 重载，不需要自己拆 I/Q。
+4. **`welch` 的 nfft 必须是偶数**（奇数时顶 bin 不是 Nyquist，幅度定标不成立）。
+5. 流式对象**非线程安全**：一个实例一个线程；`FirFilter`/`ComplexFirFilter`
+   的 `process_into()` 是零分配路径。
 
 ---
 

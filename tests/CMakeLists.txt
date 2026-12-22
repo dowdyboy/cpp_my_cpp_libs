@@ -85,8 +85,11 @@ if(TARGET mylib_image AND TARGET mylib_net AND TARGET mylib_thread AND TARGET my
 endif()
 
 if(TARGET mylib_dsp)
-    list(APPEND _test_sources test_dsp.cpp test_dsp_stream.cpp)
-    list(APPEND _test_suites dsp dsp_stream)
+    list(APPEND _test_sources test_dsp.cpp test_dsp_stream.cpp
+                       test_dsp_complex.cpp test_dsp_stream2.cpp
+                       test_dsp_resample.cpp test_dsp_framing.cpp test_dsp_design.cpp
+                       test_dsp_measure.cpp test_dsp_gen.cpp test_dsp_wav.cpp)
+    list(APPEND _test_suites dsp dsp_stream dsp_complex dsp_stream2 dsp_resample dsp_framing dsp_design dsp_measure dsp_gen dsp_wav)
     list(APPEND _test_links mylib_dsp)
 endif()
 
@@ -167,6 +170,14 @@ mylib_require_suite(infer     17 mylib_infer      test_infer.cpp)
 mylib_require_suite(preprocess 28 mylib_preprocess test_preprocess.cpp)
 mylib_require_suite(dsp       50 mylib_dsp        test_dsp.cpp)
 mylib_require_suite(dsp_stream 11 mylib_dsp       test_dsp_stream.cpp)
+mylib_require_suite(dsp_complex 10 mylib_dsp      test_dsp_complex.cpp)
+mylib_require_suite(dsp_stream2 6 mylib_dsp       test_dsp_stream2.cpp)
+mylib_require_suite(dsp_resample 7 mylib_dsp      test_dsp_resample.cpp)
+mylib_require_suite(dsp_framing 12 mylib_dsp      test_dsp_framing.cpp)
+mylib_require_suite(dsp_design 12 mylib_dsp       test_dsp_design.cpp)
+mylib_require_suite(dsp_measure 8 mylib_dsp       test_dsp_measure.cpp)
+mylib_require_suite(dsp_gen 9 mylib_dsp           test_dsp_gen.cpp)
+mylib_require_suite(dsp_wav 4 mylib_dsp           test_dsp_wav.cpp)
 mylib_require_suite(ml        12 mylib_ml         test_ml.cpp)
 mylib_require_suite(net       30 mylib_net        test_net.cpp)
 if(NOT MYLIB_NO_EXCEPTIONS)

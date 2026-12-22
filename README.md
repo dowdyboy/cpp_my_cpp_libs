@@ -149,7 +149,7 @@ python scripts/make_test_model.py models/identity_1x1x4.onnx
 | json | `my_cpp_libs::json` | nlohmann/json 3.12 | 全平台 | 路径式访问 `a.b[0].c`、异常转 Status、结构体映射 |
 | math | `my_cpp_libs::math` | Eigen 5.0 | 全平台 | 姿态转换、线性方程、最小二乘、统计/滤波 |
 | infer | `my_cpp_libs::infer` | ONNX Runtime 1.23 / ncnn | **x64 + armv7 + aarch64** | 双后端可插拔；含预处理/后处理（归一化、letterbox、softmax、NMS） |
-| dsp | `my_cpp_libs::dsp` | pocketfft | **全平台（含 armv7）** | 频谱/PSD、FIR/IIR、混频抽取、突发检测、调制识别、AM/FM/ASK/FSK/BPSK 解调；**流式（分块）处理**：`FirFilter`/`BiquadFilter`/`ComplexMixer`/`Decimator`/`Agc` 跨块保持状态 |
+| dsp | `my_cpp_libs::dsp` | pocketfft | **全平台（含 armv7）** | 频谱/PSD、CFAR、FIR/IIR、混频抽取、突发检测、调制识别、AM/FM/ASK/FSK/BPSK 解调；**复数基带（IQ）**、**流式前端**（`FirFilter`/`BiquadFilter`/`ComplexMixer`/`Decimator`/`Agc`/`Stft`/`RollingWelch`/`BurstTracker`）、有理数重采样、按指标滤波设计、同步/CRC 分帧、EVM/SNR/CFO/THD 测量、`mod_*` 生成器、PCM16 WAV 读写 |
 | ml | `my_cpp_libs::ml` | ONNX Runtime（模型由 skl2onnx 导出） | 随 infer（x64 + armv7） | sklearn 表格模型：双输出、特征顺序校验、类别名映射、批量推理；**不新增 C++ 三方库** |
 | net | `my_cpp_libs::net` | —（裸 socket） | **全平台** | TCP 客户端/服务端、UDP 广播组播、超时、SIGPIPE 安全、长度前缀分帧；**`TcpServer`**（accept 循环 + 连接上限 + 空闲超时 + 每连接 handler，noex 构建里为桩） |
 | **serial** | `my_cpp_libs::serial` | —（裸系统调用） | 全平台 | 串口：任意波特率(Windows)/标准档位(Linux)、超时读写、行读取、`flush`、端口枚举；PTY 上真跑收发；进 `-fno-exceptions` 子集 |

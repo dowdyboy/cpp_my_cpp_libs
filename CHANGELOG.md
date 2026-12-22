@@ -1,6 +1,77 @@
 # 变更记录
 
-## 未发布（基于 0.1.9）—— 巡检 A/B 修复与 Tier 1 新能力
+## 0.1.10（2026-11-22）—— DSP P0/P1：契约修复 + 复数基带/流式/重采样/分帧/测量
+
+这一版把 `assess/dsp-roadmap-2026-11-22.md` 的 P0（契约/正确性）与 P1（新能力）全部落地。
+DSP 用例 63 → **141**（`dsp 58 + dsp_stream 13 + dsp_complex 11 + dsp_stream2 7 +
+dsp_resample 7 + dsp_framing 12 + dsp_design 12 + dsp_measure 8 + dsp_gen 9 + dsp_wav 4`）；
+全仓 464 条用例在 MinGW、MSVC、`-fno-exceptions` 子集三套构建上全绿。
+
+### P0：契约修复（每条先有红用例，再改实现）
+
+1. **`welch` 奇数 nfft 直接拒绝**：奇数 nfft 的顶 bin 不是 Nyquist，单边谱 2 倍定标不成立
+   （实测满幅单音 -6.021 dB）。要奇数长度请先补零到偶数。
+2. **AGC 语义 + 限幅**：增益下降用 attack、上升用 release（旧实现反了），新增
+   `max_output` 逐样本限幅；静音后 10 ms 满幅突发过冲从 35.6 dB 降到 0 dB，稳态
+   target_rms 不变。
+3. **解调默认值/参数**：AM/FM 默认 cutoff 从 `fs/200` 改成 `min(fs/8, 4 kHz)`
+   （4k 采样、50 Hz 调制相关从 -0.824 变 +0.991）；`demod_fsk` 校验
+   `0 < space < mark < fs/2`；`demod_bpsk` 在 `|CFO|≈fs/4` 的平方环模糊区返回
+   `OutOfRange`，补零从 4× 降到 `next_pow2(n)` 并加 1M 样本上限。
+4. **流式非有限输入**：`FirFilter`/`BiquadFilter`/`ComplexFirFilter`/`ComplexMixer`
+   的 `process()` 返回 `InvalidArgument` 且状态不变；`BiquadFilter::process_inplace`
+   把坏点输出 0、复位状态，后续干净样本可恢复（旧实现一个 NaN 永久污染 z1/z2）。
+5. **分配与内存上限**：Welch 改批量 FFT + 128 KiB 分块复用缓冲，`analyze(8192)`
+   从 162 次/869 KB 降到约 40~48 次/430 KB；`fft`/`welch`/`analyze`/`demod_bpsk`/
+   `detect_bursts` 加尺寸上限，避免 `bad_alloc` 穿出 `Result`；`decimate` 抽头数
+   改 `size_t` 计算并限制 factor。
+6. **分类跨采样率稳定**：CW/FM 不再用固定 30 Hz 瞬时频率门限，改用
+   `Features::spectral_concentration`（峰值功率/总功率，CW≈0.57~0.67、
+   FM≈0.18~0.22）+ `inst_freq_quiet`；同一 CW 在 8k/48k/192k 都判 CW。
+7. **文档同步**：docs/02、docs/08、README 的能力表/契约/已知限制更新；
+   `docs/test-counts.md` 由 `mylib_tests --list` 重新生成。
+
+### P1：新能力
+
+1. **复数基带（IQ）链路**：`ComplexSpectrum` + 复 `welch`/`find_peaks`/CFAR、
+   复 `analyze`/`detect_bursts`、复 `fir_apply`/`decimate`、`ComplexFirFilter`、
+   复数 AGC（按幅度、不改相位）；`ComplexMixer` 允许负频率（上变频）。
+2. **流式前端**：`Stft`（任意块长、帧起点）、`RollingWelch`（指数平均）、
+   `BurstTracker`（自适应噪声底 + 迟滞 + 边界细化，直接输出 `BurstSegment.samples`）；
+   `FirFilter`/`ComplexFirFilter`/`Decimator` 新增零分配 `process_into()`。
+3. **有理数重采样**：`resample()` / `Resampler`（Kaiser 窗 sinc，K=32、beta=8；
+   48k→8k / 48k→44.1k 实测 SNR >90 dB；流式与批量逐点一致）。
+4. **按指标滤波设计**：`fir_design()`（Kaiser 窗，按通带/阻带/衰减自动估阶）、
+   `biquad_cascade()`（Butterworth / Chebyshev-I / Chebyshev-II，低/高通，1~8 阶）、
+   `make_kaiser_window()`；系数 float 存储并复核极点稳定性。
+5. **同步/分帧**：`find_sync_word`（容错汉明距离）、`differential_decode`（解 BPSK
+   π 模糊）、`build_frame`/`FrameReader`（MSB-first `sync|len|payload|crc16`，
+   CRC 复用 `core::codec`；坏帧跳过不吞后续好帧，长度先比 max_payload 再分配）。
+6. **测量/生成/工具**：`measure.hpp`（rms/crest/EVM/M2M4 SNR/CFO/占用带宽/THD/SINAD）、
+   `gen.hpp`（tone/AM/FM/ASK/FSK/BPSK/QPSK/AWGN/CFO）、`dsp_lab` CLI
+   （WAV PCM16 / 裸 float32 → JSON 报告）、`example_dsp_selftest`
+   （生成→解调→BER/相关的板上自检）。
+
+### 验证
+
+| 配置 | 结果 |
+|---|---|
+| MinGW x64 Release | **466/466 CTest 通过**（464 用例 + 2 守卫），0 告警 |
+| MSVC x64 Release | DSP 10 个套件 **141/141** 通过（全仓 478/478 CTest，含 cv 12） |
+| `-fno-exceptions` 子集 | **272/272 CTest 通过**（270 用例 + 2 守卫） |
+| ASan + UBSan（WSL，DSP 10 套件） | **141/141 通过**，无 sanitizer 报告 |
+| 探针 | odd nfft 拒绝；AGC 过冲 0 dB；默认 demod 相关 +0.991；FSK 非法参数 3/3 拒绝；BPSK 1010 Hz 返回 `OutOfRange`；CW 跨 fs 全判 CW |
+
+### 已知限制（继续留在路线图）
+
+- 重采样 K/beta 固定，过渡带不能按需收窄；两端有约 K=32 样本过渡区；
+- Chebyshev-II 的 `freq_hz` 按"阻带边缘"解释（不是 -3 dB 点）；极低截止频率下
+  float 系数量化会让实际 DC 增益漂移；
+- `BurstTracker` 的噪声底下限 1e-6，零噪声合成信号会给出很大的 `peak_db`；
+- QAM/OFDM/信道编码/盲均衡仍未做（docs/08 §8 的升级路径不变）。
+
+
+## 0.1.9 之后的巡检修复（已包含在 0.1.10）—— 巡检 A/B 修复与 Tier 1 新能力
 
 ### 第四轮巡检 Tier 0（2026-11-21）
 

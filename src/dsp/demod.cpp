@@ -38,14 +38,19 @@ Status check_finite(const CSamples& x) {
     return Ok();
 }
 
-/// 低通（二阶），cutoff <= 0 时用 fs/200 作为"音频/基带"默认。
+/// 低通（二阶），cutoff <= 0 时用 min(fs/8, 4 kHz) 作为"音频/基带"默认。
+///
+/// 旧默认是 fs/200：在 fs=4kHz 时等于 20 Hz，50 Hz 的调制信号会被移相到反相
+/// （实测默认路径与调制信号相关 -0.824，显式 200 Hz 时 +0.937）。音频/基带
+/// 默认应该"足够宽"，让调用方按自己的符号率再收窄，而不是替用户做一个 20 Hz 的低通。
 /// 设计失败不能静默跳过：返回 Status，由 demod_am/fm 透传给调用方。
 Status lowpass_inplace(Samples& x, double cutoff_hz, double sample_rate) {
     if (cutoff_hz < 0.0) {
         return Status(Errc::InvalidArgument,
                       "解调低通截止频率不能为负: " + std::to_string(cutoff_hz));
     }
-    const double fc = (cutoff_hz > 0.0) ? cutoff_hz : sample_rate / 200.0;
+    const double fc =
+        (cutoff_hz > 0.0) ? cutoff_hz : std::min(sample_rate / 8.0, 4000.0);
     if (fc <= 0.0 || fc >= sample_rate / 2.0) {
         return Status(Errc::InvalidArgument,
                       "解调低通截止频率必须在 (0, fs/2) 内: " + std::to_string(fc));
@@ -235,6 +240,19 @@ Result<std::vector<std::uint8_t>> demod_fsk(const Samples& x, double sample_rate
     const double sps = sample_rate / symbol_rate;
     if (sps < 2.0) return Status(Errc::InvalidArgument, "每符号采样数不足，至少 2");
 
+    // 旧实现不校验 mark/space：mark=3400 > fs/2、mark==space、space<0 都返回 Ok，
+    // 再用垃圾参数判决出 BER≈0.5 的比特。2-FSK 的参考频率必须在 (0, fs/2)，
+    // 且 mark 高于 space（接口约定 bit=1 对应 mark）。
+    if (!std::isfinite(mark_hz) || !std::isfinite(space_hz)) {
+        return Status(Errc::InvalidArgument, "mark/space 必须是有限值");
+    }
+    if (!(space_hz > 0.0) || !(mark_hz < sample_rate / 2.0) || !(space_hz < mark_hz)) {
+        return Status(Errc::InvalidArgument,
+                      "2-FSK 要求 0 < space < mark < fs/2（收到 space=" +
+                          std::to_string(space_hz) + ", mark=" + std::to_string(mark_hz) +
+                          ", fs=" + std::to_string(sample_rate) + "）");
+    }
+
     auto f = inst_freq_hz(x, sample_rate, /*absolute=*/true);
     if (!f) return f.status();
     auto sym = integrate_dump_best(f.value(), sps);
@@ -260,11 +278,21 @@ Result<std::vector<std::uint8_t>> demod_bpsk(const CSamples& x, double sample_ra
     if (sps < 4.0) return Status(Errc::InvalidArgument, "每符号采样数不足，BPSK 至少 4");
 
     // ---- 1) 平方环粗估载波频偏：x² 是一个纯音，频率 = 2×频偏 ----
-    const std::size_t n = x.size();
-    CSamples          sq(n);
+    //
+    // 旧实现固定补零到 4*n：1M 复样本 → 96 MB，10M 点 → ~1 GB，bad_alloc 会穿出
+    // Result。补零并不能变出信息，峰值位置用抛物线插值细化即可；上限 1M 点
+    // （sq + 一维 FFT 约 24 MB）先挡住内存炸弹。
+    constexpr std::size_t kMaxBpskSamples = std::size_t(1) << 20;
+    const std::size_t     n               = x.size();
+    if (n > kMaxBpskSamples) {
+        return Status(Errc::OutOfRange,
+                      "BPSK 输入过长（上限 " + std::to_string(kMaxBpskSamples) + " 个复样本）");
+    }
+    CSamples sq(n);
     for (std::size_t i = 0; i < n; ++i) sq[i] = x[i] * x[i];
 
-    auto spec = fft(sq, detail::next_pow2(n * 4));  // 补零 4 倍：频偏分辨率更细
+    const std::size_t nfft = detail::next_pow2(n);
+    auto              spec = fft(sq, nfft);
     if (!spec) return spec.status();
     std::size_t peak_bin = 0;
     double      peak_mag = 0.0;
@@ -275,11 +303,32 @@ Result<std::vector<std::uint8_t>> demod_bpsk(const CSamples& x, double sample_ra
             peak_bin = k;
         }
     }
-    const double nfft   = static_cast<double>(spec.value().size());
-    const double bin_hz = sample_rate / nfft;
-    const double f2     = (peak_bin <= spec.value().size() / 2)
+    const double bin_hz = sample_rate / static_cast<double>(nfft);
+    double       f2     = (peak_bin <= spec.value().size() / 2)
                               ? static_cast<double>(peak_bin) * bin_hz
-                              : (static_cast<double>(peak_bin) - nfft) * bin_hz;
+                              : (static_cast<double>(peak_bin) - static_cast<double>(nfft)) * bin_hz;
+    // 抛物线插值：把频偏估计从"一个 bin"细化到"0.1 个 bin"量级，代价只有三次 abs。
+    if (peak_bin > 0 && peak_bin + 1 < spec.value().size()) {
+        const double y0    = std::abs(spec.value()[peak_bin - 1]);
+        const double y1    = std::abs(spec.value()[peak_bin]);
+        const double y2    = std::abs(spec.value()[peak_bin + 1]);
+        const double denom = y0 - 2.0 * y1 + y2;
+        if (std::fabs(denom) > 1e-20) {
+            const double delta = 0.5 * (y0 - y2) / denom;
+            if (delta > -0.5 && delta < 0.5) {
+                f2 = (static_cast<double>(peak_bin) + delta) * bin_hz;
+                if (f2 > sample_rate / 2.0) f2 -= sample_rate;
+            }
+        }
+    }
+
+    // 平方环只能测到 |2*CFO|；当它接近 fs/2 时已经折回，测出的 CFO 幅度不再可信
+    // （实测 CFO=1010 Hz @ fs=4k 时 BER≈0.46，但旧实现仍返回 Ok）。这里把
+    // |CFO| ≈ fs/4 的模糊区明确标出来，而不是静默给错比特。
+    if (std::fabs(f2) >= 0.9 * sample_rate / 2.0) {
+        return Status(Errc::OutOfRange,
+                      "BPSK 载波频偏超过平方环可测范围（|CFO| 需 < ~0.45*fs）");
+    }
     const double cfo_mag = std::fabs(f2) / 2.0;
 
     // ---- 2) 频偏符号 + 符号定时：两个候选各试一遍，用相干度×功率挑 ----

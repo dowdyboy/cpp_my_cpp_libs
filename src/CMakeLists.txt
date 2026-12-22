@@ -95,6 +95,7 @@ endif()
 if(MYLIB_ENABLE_DSP)
     mylib_add_component(dsp
         SOURCES dsp/spectrum.cpp dsp/filter.cpp dsp/stream.cpp dsp/analyze.cpp dsp/demod.cpp
+                dsp/resample.cpp dsp/framing.cpp dsp/design.cpp dsp/measure.cpp dsp/gen.cpp
         LINK mylib_core deps::pocketfft)
     target_compile_definitions(mylib_dsp PUBLIC MYLIB_ENABLE_DSP_COMPONENT=1)
     list(APPEND MYLIB_TARGETS mylib_dsp)

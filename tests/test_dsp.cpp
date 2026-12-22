@@ -1306,3 +1306,103 @@ MYTEST_CASE(dsp_invalid_arguments) {
     CHECK_ERR(my::dsp::decimate(my::dsp::Samples(100, 0.0f), 0, 1000.0));
     CHECK_ERR(my::dsp::demod_bpsk(CSamples(10, Complex(1, 0)), 1000.0, 200.0));  // 样本太少
 }
+
+// -----------------------------------------------------------------------------
+//  0.1.10 P0：契约修复的回归用例
+// -----------------------------------------------------------------------------
+
+// 奇数 nfft 的顶 bin 不是 Nyquist，单边谱的幅度定标不成立；直接拒绝。
+MYTEST_CASE(dsp_welch_rejects_odd_nfft) {
+    auto x = sine(1000.0, 8000.0, 4096);
+    CHECK_ERR(my::dsp::welch(x, 8000.0, 1023));
+    CHECK_ERR(my::dsp::welch(x, 8000.0, 17));
+
+    // 偶数 nfft + 正好落在 bin 中心的满幅单音：峰值应为 0.00 dBFS。
+    auto        tone = sine(1000.0, 8000.0, 4096);
+    CHECK_OK_VALUE(s, my::dsp::welch(tone, 8000.0, 1024, 0.5f, my::dsp::Window::Rect));
+    CHECK_NEAR(s.peak_db, 0.0, 0.05);
+}
+
+// 默认 cutoff 不能让 50 Hz 调制反相（旧默认 fs/200 在 4 kHz 下只有 20 Hz）。
+MYTEST_CASE(dsp_demod_default_cutoff_not_inverted) {
+    const double fs = 4000.0, fc = 1000.0, fm = 50.0;
+    const std::size_t n = 16000;
+    Samples am(n), ref(n);
+    double  ph = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double m = std::sin(2.0 * kPi * fm * static_cast<double>(i) / fs);
+        ref[i] = static_cast<float>(m);
+        am[i]  = static_cast<float>((1.0 + 0.5 * m) * std::sin(ph));
+        ph += 2.0 * kPi * fc / fs;
+    }
+    CHECK_OK_VALUE(def, my::dsp::demod_am(am, fs));
+    CHECK(correlation(def, ref) > 0.9);
+
+    CHECK_OK_VALUE(exp, my::dsp::demod_am(am, fs, 200.0));
+    CHECK(correlation(exp, ref) > 0.9);
+
+    // FM 同一默认路径
+    Samples fm_sig(n);
+    ph = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double m = std::sin(2.0 * kPi * fm * static_cast<double>(i) / fs);
+        fm_sig[i] = static_cast<float>(std::sin(ph));
+        ph += 2.0 * kPi * (fc + 200.0 * m) / fs;
+    }
+    CHECK_OK_VALUE(fdef, my::dsp::demod_fm(fm_sig, fs));
+    CHECK(correlation(fdef, ref) > 0.9);
+}
+
+// 2-FSK 的 mark/space 必须在 (0, fs/2) 内且 mark > space；旧实现全部返回 Ok。
+MYTEST_CASE(dsp_demod_fsk_rejects_invalid_tones) {
+    auto x = sine(1200.0, 4000.0, 2000);
+    CHECK_ERR(my::dsp::demod_fsk(x, 4000.0, 100.0, 3400.0, 2200.0));  // mark > fs/2
+    CHECK_ERR(my::dsp::demod_fsk(x, 4000.0, 100.0, 1200.0, 1200.0));  // 相等
+    CHECK_ERR(my::dsp::demod_fsk(x, 4000.0, 100.0, 1200.0, -100.0));  // space < 0
+    CHECK_ERR(my::dsp::demod_fsk(x, 4000.0, 100.0, 1200.0, 0.0));     // space == 0
+    CHECK_ERR(my::dsp::demod_fsk(x, 4000.0, 100.0, 1200.0, 1500.0));  // mark < space
+}
+
+// BPSK 平方环的模糊区：|CFO| ≈ fs/4 必须明确报错，不能静默输出 BER≈0.46。
+MYTEST_CASE(dsp_demod_bpsk_rejects_cfo_ambiguity) {
+    const double fs = 4000.0, sym_rate = 100.0;
+    const std::size_t sps = 40, nsym = 120;
+    const auto bits = random_bits(nsym, 11u);
+
+    auto make = [&](double cfo) {
+        CSamples x(nsym * sps);
+        double   ph = 0.0;
+        for (std::size_t k = 0; k < nsym; ++k) {
+            const float s = bits[k] ? 1.0f : -1.0f;
+            for (std::size_t i = 0; i < sps; ++i) {
+                x[k * sps + i] = Complex(static_cast<float>(s * std::cos(ph)),
+                                         static_cast<float>(s * std::sin(ph)));
+                ph += 2.0 * kPi * cfo / fs;
+            }
+        }
+        return x;
+    };
+
+    CHECK_ERR(my::dsp::demod_bpsk(make(1010.0), fs, sym_rate));
+    CHECK_OK_VALUE(ok, my::dsp::demod_bpsk(make(300.0), fs, sym_rate));
+    CHECK(ber(ok, bits, true) < 0.02);
+}
+
+// 同一 CW 在 8k/48k/192k 都应判 CW（旧实现 48k/192k 判 FM，置信度 1.00）。
+MYTEST_CASE(dsp_classify_cw_across_sample_rates) {
+    for (double fs : {8000.0, 48000.0, 192000.0}) {
+        auto x = sine(1000.0, fs, 8192, 0.5);
+        add_awgn(x, 20.0, 7u);
+        CHECK_OK_VALUE(f, my::dsp::analyze(x, fs));
+        const auto c = my::dsp::classify(f);
+        EXPECT_EQ(static_cast<int>(c.modulation), static_cast<int>(my::dsp::Modulation::CW));
+        EXPECT(c.confidence > 0.5f);
+    }
+}
+
+// factor 过大时用 size_t 算抽头数并显式拒绝，不能 int 溢出后去分配。
+MYTEST_CASE(dsp_decimate_rejects_huge_factor) {
+    auto x = sine(100.0, 1000.0, 1000);
+    CHECK_ERR(my::dsp::decimate(x, 200000, 1000.0));
+    CHECK_ERR(my::dsp::decimate(x, 0, 1000.0));
+}
