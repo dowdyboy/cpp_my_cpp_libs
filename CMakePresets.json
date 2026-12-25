@@ -15,10 +15,10 @@
 
     {
       "name": "win-msvc",
-      "displayName": "Windows x64 / MSVC (VS 2026)",
-      "description": "宿主原生构建；唯一支持 ONNX Runtime 预编译包的方式",
+      "displayName": "Windows x64 / MSVC (VS 2022)",
+      "description": "宿主原生构建；唯一支持 ONNX Runtime 预编译包的方式。（生成器原为 VS 2026——本机装的是 VS 2022 17.8/MSVC 14.38，编 C++17 + 链 ORT 实测无碍；换 VS2026 机器时改回 18 2026 即可）",
       "inherits": "base",
-      "generator": "Visual Studio 18 2026",
+      "generator": "Visual Studio 17 2022",
       "architecture": "x64",
       "cacheVariables": {
         "MYLIB_ENABLE_NCNN": "ON",
@@ -72,13 +72,17 @@
     {
       "name": "linux-armv7",
       "displayName": "Linux armv7-A 硬浮点（2024 版 SDK / glibc 2.39）",
-      "description": "**编译链接验证**用。产物的 glibc 要求 >=2.38，PetaLinux 2020.2(glibc 2.30) 的板子跑不起来 —— 上板请用 linux-armv7-static 或 linux-armv7-sdk2020",
+      "description": "**编译链接验证**用。产物的 glibc 要求 >=2.38，PetaLinux 2020.2(glibc 2.30) 的板子跑不起来 —— 上板请用 linux-armv7-static 或 linux-armv7-sdk2020。MYLIB_ARMV7_REAL_COMPILER=ON 绕过 Xilinx 启动器的 -D 引号剥离缺陷（见工具链文件注释）；PATH 加 SDK 的 usr/bin 是真编译器的 DLL 解析需要",
       "inherits": "base",
       "generator": "Ninja",
       "toolchainFile": "${sourceDir}/cmake/toolchains/linux-armv7-zynq.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_MAKE_PROGRAM": "D:/ProgramFiles/ninja-win/ninja.exe"
+        "CMAKE_MAKE_PROGRAM": "D:/ProgramFiles/ninja-win/ninja.exe",
+        "MYLIB_ARMV7_REAL_COMPILER": "ON"
+      },
+      "environment": {
+        "PATH": "D:/ProgramData/gcc-arm-linux-gnueabi/x86_64-petalinux-mingw32/usr/bin;$penv{PATH}"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },
@@ -93,10 +97,14 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_MAKE_PROGRAM": "D:/ProgramFiles/ninja-win/ninja.exe",
+        "MYLIB_ARMV7_REAL_COMPILER": "ON",
         "MYLIB_ENABLE_ONNXRUNTIME": "OFF",
         "MYLIB_ENABLE_NCNN": "ON",
         "MYLIB_BUILD_EXAMPLES": "OFF",
         "CMAKE_EXE_LINKER_FLAGS": "-static"
+      },
+      "environment": {
+        "PATH": "D:/ProgramData/gcc-arm-linux-gnueabi/x86_64-petalinux-mingw32/usr/bin;$penv{PATH}"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },

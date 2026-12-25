@@ -241,6 +241,20 @@ if(MYLIB_ENABLE_HTTP)
         endif()
         target_compile_definitions(deps_httplib INTERFACE
             CPPHTTPLIB_THREAD_POOL_COUNT=${MYLIB_HTTP_THREAD_POOL})
+
+        # TLS（MYLIB_ENABLE_HTTP_TLS）：httplib 只有定义了 CPPHTTPLIB_OPENSSL_SUPPORT
+        # 才启用 SSL 通道（https/wss）。OpenSSL 不进 resources/——用 MYLIB_OPENSSL_ROOT
+        # 指本机安装（msys2 ucrt64 / conda Library / 官方 Win64 包），留空走默认搜索。
+        if(MYLIB_ENABLE_HTTP_TLS)
+            if(MYLIB_OPENSSL_ROOT)
+                set(OPENSSL_ROOT_DIR "${MYLIB_OPENSSL_ROOT}")
+            endif()
+            find_package(OpenSSL REQUIRED)
+            target_compile_definitions(deps_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_link_libraries(deps_httplib INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+            message(STATUS "[deps] cpp-httplib TLS: OpenSSL ${OPENSSL_VERSION} 已启用")
+        endif()
+
         message(STATUS "[deps] cpp-httplib: ${MYLIB_DEP_httplib-0.66.0}（线程池 ${MYLIB_HTTP_THREAD_POOL}）")
     else()
         message(FATAL_ERROR

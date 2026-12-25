@@ -153,7 +153,7 @@ python scripts/make_test_model.py models/identity_1x1x4.onnx
 | ml | `my_cpp_libs::ml` | ONNX Runtime（模型由 skl2onnx 导出） | 随 infer（x64 + armv7） | sklearn 表格模型：双输出、特征顺序校验、类别名映射、批量推理；**不新增 C++ 三方库** |
 | net | `my_cpp_libs::net` | —（裸 socket） | **全平台** | TCP 客户端/服务端、UDP 广播组播、超时、SIGPIPE 安全、长度前缀分帧；**`TcpServer`**（accept 循环 + 连接上限 + 空闲超时 + 每连接 handler，noex 构建里为桩） |
 | **serial** | `my_cpp_libs::serial` | —（裸系统调用） | 全平台 | 串口：任意波特率(Windows)/标准档位(Linux)、超时读写、行读取、`flush`、端口枚举；PTY 上真跑收发；进 `-fno-exceptions` 子集 |
-| http | `my_cpp_libs::http` | cpp-httplib 0.66 | 全平台 | HTTP 客户端 + 服务端、JSON 便捷接口、线程池可配；公共头不暴露 httplib |
+| http | `my_cpp_libs::http` | cpp-httplib 0.66 | 全平台 | HTTP 客户端 + 服务端、JSON 便捷接口、线程池可配；公共头不暴露 httplib。**WebSocket**（`WsClient` + `Server::web_socket`）与 **Socket.IO 客户端**（`my::socketio`，对端 Node 服务）也在本组件，见 [docs/15](docs/15-实时通信-WebSocket与SocketIO.md)。**TLS（客户端+服务端）**：`-DMYLIB_ENABLE_HTTP_TLS=ON` + `MYLIB_OPENSSL_ROOT` → https/wss 客户端 + HTTPS 服务端（含 mTLS 选项）可用，见 [docs/10 §8](docs/10-网络与HTTP.md) |
 | image | `my_cpp_libs::image` | stb_image 2.32 | **全平台（含 armv7）** | 解码/编码、缩放、letterbox→张量；**不依赖 OpenCV**，板端走这条 |
 | cv | `my_cpp_libs::cv` | OpenCV 4.12（可选；CI 用 apt 的 4.6 验过） | x64 + **armv7**（`third_party/opencv-4.12.0-armv7`，随 `dist/` 的 armv7 包一起分发） | 图像 IO、letterbox 预处理、坐标逆变换 |
 
@@ -215,6 +215,30 @@ wsl -d Ubuntu-24.04 -u root -- bash scripts/run-tests-asan-wsl.sh
 
 `build/<preset>/bin/model_inspect`，见 [推理方案](docs/04-推理方案与模型兼容性.md)。
 
+## Python 绑定（可选，host-only）
+
+研究/原型工作流：在 conda t2 这类 Python 环境里调同一套 C++ 实现（板端用不上——那边没有 Python 运行时）：
+
+```powershell
+# 一次性：装 pybind11（CMake 经由 Python 找它的配置）
+D:\ProgramFiles\miniconda3\envs\t2\python.exe -m pip install pybind11
+
+# 构建（指定目标 Python 保证 ABI 匹配；产物 build/<preset>/py/my_cpp_libs.pyd）
+cmake -S . -B build/win-py -G Ninja -DMYLIB_ENABLE_PYTHON=ON `
+  -DPython_EXECUTABLE=D:/ProgramFiles/miniconda3/envs/t2/python.exe
+cmake --build build/win-py
+
+# 使用（PYTHONPATH 指向模块目录；冒烟脚本见 tests/python/test_smoke.py）
+$env:PYTHONPATH = "build/win-py/py"
+D:\ProgramFiles\miniconda3\envs\t2\python.exe tests\python\test_smoke.py
+```
+
+v2 绑定面：`my_cpp_libs.log`（init/写入/级别/shutdown）+ `my_cpp_libs.SocketioClient`
+（全 P0+P1+P2 API：文本/二进制/ack/多 namespace/EIO=3）+ `my_cpp_libs.SocketioNamespace`
+（namespace 视图，持父客户端强引用——GC 顺序安全）。JSON 边界用字符串、二进制用 bytes、
+失败抛 Python 异常、回调自动取 GIL；MinGW 下运行时 DLL 自动拷到模块旁
+（Python 3.8+ 不再搜 PATH 找扩展模块依赖）。实现见 `src/python/bindings.cpp`。
+
 ## 目录结构
 
 ```
@@ -256,6 +280,7 @@ docs/                   规划、API、构建、推理、OpenCV、板端验证�
   为什么小模型反而更慢、为什么合成校准集不可信、以及 ARMv7 上别照搬 x86 数字
 - [串口通信](docs/13-串口通信.md) —— 为什么自己封 COM/termios、超时为什么不算错误、PTY 上怎么真测、板端 dialout/by-id/流控实践
 - [协议编解码与崩溃捕获](docs/14-协议编解码与崩溃捕获.md) —— CRC16/CRC32、hex/base64、COBS 分帧、`my::crash` 的现场输出与能力边界
+- [实时通信：WebSocket 与 Socket.IO](docs/15-实时通信-WebSocket与SocketIO.md) —— 协议选型（为什么手写）、线格式依据、API 与线程模型、双层测试策略（自包含互拍 + 真 Node 对拍）、P1/P2 路线
 - [测试用例数](docs/test-counts.md) —— 由 `mylib_tests --list` 生成的单一来源；CI 校验，避免手写数字漂移
 
 ## 三方库来源

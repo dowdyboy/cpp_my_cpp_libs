@@ -35,6 +35,10 @@ namespace my::http {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+/// WebSocket 会话，定义在 ws.hpp（同 http 组件）。这里只前向声明，让 Server
+/// 能声明 web_socket() 路由而不必把 ws.hpp 拉进公共头的包含图。
+class WsSession;
+
 // =============================================================================
 //  请求 / 响应
 // =============================================================================
@@ -77,11 +81,19 @@ struct Response {
 //  客户端
 // =============================================================================
 struct ClientOptions {
-    /// 形如 "http://192.168.1.50:5000"（只支持 http://，TLS 见文档）
+    /// 形如 "http://192.168.1.50:5000"；"https://…" 仅在 TLS 构建
+    /// （-DMYLIB_ENABLE_HTTP_TLS=ON + OpenSSL）下支持，否则 create() 明确报 Unsupported
     std::string base_url;
     int         connect_timeout_ms = 2000;
     int         read_timeout_ms    = 5000;
     std::string user_agent         = "my_cpp_libs-http/0.1";
+
+    // ---- TLS（仅 MYLIB_ENABLE_HTTP_TLS 构建生效；非 TLS 构建忽略这两个字段） ----
+    /// CA bundle 文件（PEM）。空 = 系统默认信任库；自签证书就指向那张证书。
+    std::string ca_bundle;
+    /// 主机名校验（默认开：证书 SAN/CN 必须匹配 URL 主机名）。
+    /// 关掉只跳过名字检查，证书链校验仍然生效。
+    bool verify_hostname = true;
 };
 
 class Client {
@@ -129,6 +141,15 @@ struct ServerOptions {
     int         read_timeout_s    = 5;
     int         write_timeout_s   = 5;
     std::size_t max_payload_bytes = 8 * 1024 * 1024;
+
+    // ---- TLS（服务端 HTTPS；需 -DMYLIB_ENABLE_HTTP_TLS=ON 构建） ----
+    /// 证书（PEM）与私钥路径。**两者都设置**才启用 HTTPS；只设一个 → InvalidArgument；
+    /// 非 TLS 构建下设置它们 → create() 明确报 Unsupported（fail-closed）。
+    std::string cert_path;
+    std::string key_path;
+    /// mTLS（可选）：客户端 CA 证书文件 / 目录。都留空 = 不校验客户端证书。
+    std::string client_ca_cert_file_path;
+    std::string client_ca_cert_dir_path;
     /// Windows 专用取舍：false（默认）= SO_EXCLUSIVEADDRUSE，端口被占用时 create()
     /// 能发现；true = SO_REUSEADDR，重启后能立刻重绑，但同一端口也能被第二个 Server
     /// 绑上（请求随机分流）。POSIX 下始终保留 SO_REUSEADDR（不允许重复监听）。
@@ -158,6 +179,17 @@ public:
     MYLIB_API void   patch(const std::string& path, Handler handler);
     MYLIB_API void   del(const std::string& path, Handler handler);
     MYLIB_API void   options(const std::string& path, Handler handler);
+
+    /// 注册 WebSocket 路由（httplib 的 Server::WebSocket，与 HTTP 路由同端口
+    /// 同监听——Upgrade 握手本来就是一次 HTTP 请求）。
+    ///
+    /// handler **每连接一次**，跑在线程池 worker 上，阻塞读循环直到返回或
+    /// close()；一条 WS 连接终身占一个 worker（池大小 = MYLIB_HTTP_THREAD_POOL，
+    /// 默认 4，板端建议 2）——WS 连接数接近池大小时 HTTP 路由会排队，部署要算账。
+    ///
+    /// handler 抛异常：记 stderr 后关闭该连接（其余连接不受影响）。
+    /// handler 里用 WsSession::receive(timeout>0) 可实现带空闲超时的读循环。
+    MYLIB_API Status web_socket(const std::string& path, std::function<void(WsSession&)> handler);
 
     /// 静态文件目录（可选）。目录本身必须是 UTF-8 路径；Windows 上 httplib 的静态文件
     /// 读取仍走 ANSI，因此非 ASCII 目录会在这里被明确拒绝（而不是静默 404）。

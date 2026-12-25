@@ -65,9 +65,12 @@
 #  include "my_cpp_libs/serial/serial.hpp"
 #endif
 
-// http 组件（客户端+服务端，封装 cpp-httplib）
+// http 组件（客户端+服务端，封装 cpp-httplib；WebSocket 扩展与 Socket.IO
+// 客户端挂在同一组件下：WS 握手就是 HTTP Upgrade，socketio 跑在 WS 之上）
 #if defined(MYLIB_ENABLE_HTTP_COMPONENT)
 #  include "my_cpp_libs/http/http.hpp"
+#  include "my_cpp_libs/http/ws.hpp"
+#  include "my_cpp_libs/socketio/socketio.hpp"
 #endif
 
 // ml 组件（sklearn→ONNX 表格模型推理）

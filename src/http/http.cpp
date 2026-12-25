@@ -1,6 +1,7 @@
 #include "my_cpp_libs/http/http.hpp"
 
 #include "my_cpp_libs/core/path_utf8.hpp"
+#include "my_cpp_libs/http/ws.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -46,6 +47,20 @@ std::string to_lower(std::string_view s) {
 std::string shorten(const std::string& s, std::size_t n) {
     if (s.size() <= n) return s;
     return s.substr(0, n) + "…";
+}
+
+/// httplib::Request → 我们的 Request（HTTP 路由与 WebSocket 会话共用）
+Request to_my_request(const httplib::Request& req) {
+    Request r;
+    r.method = req.method;
+    r.path   = req.path;
+    r.body   = req.body;
+    for (const auto& kv : req.headers) r.headers.emplace_back(kv.first, kv.second);
+    // httplib 的语义：req.params 是**已解码的 query 参数**，
+    // req.path_params 是路由 /x/:id 捕获的**路径参数**。
+    for (const auto& kv : req.params) r.query.emplace_back(kv.first, kv.second);
+    for (const auto& kv : req.path_params) r.params.emplace_back(kv.first, kv.second);
+    return r;
 }
 
 const char* error_name(httplib::Error e) {
@@ -208,6 +223,10 @@ void Response::set_error(int code, std::string message) {
 // =============================================================================
 struct Client::Impl {
     std::unique_ptr<httplib::Client> cli;
+#ifdef MYLIB_HTTP_TLS
+    // https 专用：与 cli 互斥（create() 按 scheme 二选一）
+    std::unique_ptr<httplib::SSLClient> ssl;
+#endif
 };
 
 Client::Client() = default;
@@ -219,14 +238,17 @@ Result<Client> Client::create(const ClientOptions& options) {
     if (options.base_url.empty()) return Status(Errc::InvalidArgument, "base_url 为空");
 
     std::string url = options.base_url;
-    if (url.rfind("http://", 0) != 0) {
-        if (url.rfind("https://", 0) == 0) {
-            return Status(Errc::Unsupported,
-                          "本构建不支持 https（需要 CPPHTTPLIB_OPENSSL_SUPPORT + OpenSSL）");
-        }
-        return Status(Errc::InvalidArgument, "base_url 必须以 http:// 开头: " + options.base_url);
+    const bool  https = url.rfind("https://", 0) == 0;
+    if (https) {
+#ifndef MYLIB_HTTP_TLS
+        return Status(Errc::Unsupported,
+                      "本构建不支持 https：请用 -DMYLIB_ENABLE_HTTP_TLS=ON 重新配置（需要 OpenSSL）");
+#endif
+    } else if (url.rfind("http://", 0) != 0) {
+        return Status(Errc::InvalidArgument,
+                      "base_url 必须以 http:// 或 https:// 开头: " + options.base_url);
     }
-    url = url.substr(7);
+    url = url.substr(https ? 8 : 7);
     while (!url.empty() && url.back() == '/') url.pop_back();
 
     // ---- host[:port] 解析 ----
@@ -288,6 +310,24 @@ Result<Client> Client::create(const ClientOptions& options) {
 
     Client c;
     c.impl_ = std::make_unique<Impl>();
+#ifdef MYLIB_HTTP_TLS
+    if (https) {
+        try {
+            c.impl_->ssl = std::make_unique<httplib::SSLClient>(host, port);
+            if (!options.ca_bundle.empty()) {
+                c.impl_->ssl->set_ca_cert_path(options.ca_bundle);
+            }
+            c.impl_->ssl->enable_server_hostname_verification(options.verify_hostname);
+            c.impl_->ssl->set_connection_timeout(std::chrono::milliseconds(options.connect_timeout_ms));
+            c.impl_->ssl->set_read_timeout(std::chrono::milliseconds(options.read_timeout_ms));
+            c.impl_->ssl->set_write_timeout(std::chrono::milliseconds(options.read_timeout_ms));
+            c.impl_->ssl->set_default_headers({{"User-Agent", options.user_agent}});
+        } catch (const std::exception& e) {
+            return Status(Errc::RuntimeError, std::string("创建 HTTPS 客户端失败: ") + e.what());
+        }
+        return c;
+    }
+#endif
     try {
         c.impl_->cli = std::make_unique<httplib::Client>(host, port);
     } catch (const std::exception& e) {
@@ -300,7 +340,14 @@ Result<Client> Client::create(const ClientOptions& options) {
     return c;
 }
 
-bool Client::valid() const noexcept { return impl_ != nullptr && impl_->cli != nullptr; }
+bool Client::valid() const noexcept {
+    if (!impl_) return false;
+#ifdef MYLIB_HTTP_TLS
+    return impl_->cli != nullptr || impl_->ssl != nullptr;
+#else
+    return impl_->cli != nullptr;
+#endif
+}
 
 Result<Response> Client::request(const std::string& method, const std::string& path,
                                  const std::string& body, const std::string& content_type,
@@ -316,7 +363,12 @@ Result<Response> Client::request(const std::string& method, const std::string& p
     for (const auto& kv : extra_headers) req.set_header(kv.first, kv.second);
 
     try {
+#ifdef MYLIB_HTTP_TLS
+        httplib::Result res = (impl_->ssl != nullptr) ? impl_->ssl->send(req)
+                                                      : impl_->cli->send(req);
+#else
         auto res = impl_->cli->send(req);
+#endif
         if (!res) return map_error(res.error(), method + " " + path);
         return to_response(res.value());
     } catch (const std::exception& e) {
@@ -361,7 +413,9 @@ Result<Response> Client::post_json(const std::string& path, const my::json::Docu
 //  Server
 // =============================================================================
 struct Server::Impl {
-    httplib::Server         svr;
+    // 基类指针持有：plain Server 或 SSLServer（httplib 的 Server 有虚析构，
+    // SSLServer : public Server —— 多态持有是安全的，全部接口走基类）
+    std::unique_ptr<httplib::Server> svr;
     ServerOptions           opts;
     std::thread             thread;
     std::atomic<bool>       running{false};
@@ -387,11 +441,51 @@ Server& Server::operator=(Server&& other) noexcept {
 }
 
 Result<Server> Server::create(const ServerOptions& options) {
+    // ---- 先校验选项：此时 Impl 还不存在，失败返回**不携带半初始化 Server**
+    //      （impl_ 在而 svr 为空 → 析构里 stop() 解引用空指针，实测 SIGSEGV） ----
+    const bool want_tls = !options.cert_path.empty() || !options.key_path.empty();
+    if (want_tls && (options.cert_path.empty() || options.key_path.empty())) {
+        return Status(Errc::InvalidArgument, "HTTPS 需要 cert_path 与 key_path 同时设置");
+    }
+#ifndef MYLIB_HTTP_TLS
+    if (want_tls) {
+        return Status(Errc::Unsupported,
+                      "服务端 HTTPS 需要 -DMYLIB_ENABLE_HTTP_TLS=ON 重新配置（需要 OpenSSL）");
+    }
+#endif
+
     Server s;
     s.impl_      = std::make_shared<Impl>();
     s.impl_->opts = options;
 
-    auto& svr = s.impl_->svr;
+    // ---- 服务端对象：HTTPS（SSLServer）或 plain Server ----
+#ifdef MYLIB_HTTP_TLS
+    if (want_tls) {
+        try {
+            s.impl_->svr = std::make_unique<httplib::SSLServer>(
+                options.cert_path.c_str(), options.key_path.c_str(),
+                options.client_ca_cert_file_path.empty() ? nullptr
+                                                         : options.client_ca_cert_file_path.c_str(),
+                options.client_ca_cert_dir_path.empty() ? nullptr
+                                                        : options.client_ca_cert_dir_path.c_str());
+        } catch (const std::exception& e) {
+            s.impl_->svr.reset();  // 留干净状态：析构/stop() 不会碰半初始化对象
+            return Status(Errc::RuntimeError, std::string("创建 HTTPS 服务端失败: ") + e.what());
+        }
+        if (!s.impl_->svr->is_valid()) {
+            s.impl_->svr.reset();
+            return Status(Errc::RuntimeError,
+                          "HTTPS 服务端无效：证书/私钥加载或 SSL 初始化失败（cert=" +
+                              options.cert_path + ", key=" + options.key_path + "）");
+        }
+    } else {
+        s.impl_->svr = std::make_unique<httplib::Server>();
+    }
+#else
+    s.impl_->svr = std::make_unique<httplib::Server>();
+#endif
+
+    auto& svr = *s.impl_->svr;
     svr.set_socket_options(options.reuse_addr ? server_socket_options_reuse : server_socket_options);
     svr.set_read_timeout(options.read_timeout_s, 0);
     svr.set_write_timeout(options.write_timeout_s, 0);
@@ -418,15 +512,7 @@ Status Server::route(const std::string& method, const std::string& path, Handler
     if (!handler) return Status(Errc::InvalidArgument, "handler 为空");
     if (path.empty()) return Status(Errc::InvalidArgument, "路由 path 为空");
     auto fn = [h = std::move(handler)](const httplib::Request& req, httplib::Response& res) {
-        Request r;
-        r.method = req.method;
-        r.path   = req.path;
-        r.body   = req.body;
-        for (const auto& kv : req.headers) r.headers.emplace_back(kv.first, kv.second);
-        // httplib 的语义：req.params 是**已解码的 query 参数**，
-        // req.path_params 是路由 /x/:id 捕获的**路径参数**。
-        for (const auto& kv : req.params) r.query.emplace_back(kv.first, kv.second);
-        for (const auto& kv : req.path_params) r.params.emplace_back(kv.first, kv.second);
+        Request r = to_my_request(req);
 
         Response out;
         {
@@ -457,17 +543,17 @@ Status Server::route(const std::string& method, const std::string& path, Handler
 
     const std::string m = to_lower(method);
     if (m == "get") {
-        impl_->svr.Get(path, fn);
+        impl_->svr->Get(path, fn);
     } else if (m == "post") {
-        impl_->svr.Post(path, fn);
+        impl_->svr->Post(path, fn);
     } else if (m == "put") {
-        impl_->svr.Put(path, fn);
+        impl_->svr->Put(path, fn);
     } else if (m == "patch") {
-        impl_->svr.Patch(path, fn);
+        impl_->svr->Patch(path, fn);
     } else if (m == "delete") {
-        impl_->svr.Delete(path, fn);
+        impl_->svr->Delete(path, fn);
     } else if (m == "options") {
-        impl_->svr.Options(path, fn);
+        impl_->svr->Options(path, fn);
     } else {
         return Status(Errc::Unsupported,
                       "不支持的 HTTP 方法: " + method + "（可用 GET/POST/PUT/PATCH/DELETE/OPTIONS）");
@@ -517,6 +603,33 @@ void Server::options(const std::string& path, Handler handler) {
     }
 }
 
+Status Server::web_socket(const std::string& path, std::function<void(WsSession&)> handler) {
+    if (!impl_) return Status(Errc::NotInitialized, "Server 未创建");
+    if (!handler) return Status(Errc::InvalidArgument, "handler 为空");
+    if (path.empty()) return Status(Errc::InvalidArgument, "WebSocket 路由 path 为空");
+
+    auto fn = [h = std::move(handler)](const httplib::Request& req,
+                                       httplib::ws::WebSocket& ws) {
+        // 与 HTTP 路由同样的死锁防护：WS handler 跑在线程池 worker 上，
+        // 里面调 stop() 只能 detach 不能 join（见文件顶部的注释）。
+        HandlerScope scope;
+        const Request myreq = to_my_request(req);
+        auto          sess  = detail::make_ws_session(&ws, myreq);
+        try {
+            h(sess);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[my_cpp_libs] WebSocket handler 抛异常（关闭该连接）: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[my_cpp_libs] WebSocket handler 抛未知异常（关闭该连接）\n");
+        }
+        // handler 返回后由 httplib 回收连接；这里不主动 close，
+        // 优雅关闭（发 close 帧）与否留给 handler 自己决定。
+    };
+    impl_->svr->WebSocket(path, fn);
+    return Ok();
+}
+
 Status Server::set_mount_point(const std::string& mount_point, const std::string& dir) {
     if (!impl_) return Status(Errc::NotInitialized, "Server 未创建");
     if (dir.empty()) return Status(Errc::InvalidArgument, "静态目录为空");
@@ -535,7 +648,7 @@ Status Server::set_mount_point(const std::string& mount_point, const std::string
         }
     }
 #endif
-    if (!impl_->svr.set_mount_point(mount_point, dir)) {
+    if (!impl_->svr->set_mount_point(mount_point, dir)) {
         return Status(Errc::IoError, "挂载静态目录失败: " + dir);
     }
     return Ok();
@@ -545,7 +658,7 @@ Status Server::listen() {
     if (!impl_) return Status(Errc::NotInitialized, "Server 未创建");
     impl_->stopped = false;
     impl_->running = true;
-    const bool ok  = impl_->svr.listen_after_bind();
+    const bool ok  = impl_->svr->listen_after_bind();
     impl_->running = false;
     // stop() 主动停止时 httplib 也会返回 false（监听 fd 已被关掉），这不算故障
     if (!ok && !impl_->stopped.load()) return Status(Errc::IoError, "HTTP 服务异常退出");
@@ -572,7 +685,7 @@ Status Server::listen_async() {
         impl->stopped = false;
         try {
             impl->thread = std::thread([impl] {
-                impl->svr.listen_after_bind();
+                impl->svr->listen_after_bind();
                 impl->running = false;
             });
         } catch (const std::exception& e) {
@@ -583,7 +696,7 @@ Status Server::listen_async() {
 
     // 等后台线程真正进入 accept 循环（或立刻失败），避免把"启动失败"报成成功
     for (int i = 0; i < 200; ++i) {
-        if (impl->svr.is_running()) return Ok();
+        if (impl->svr->is_running()) return Ok();
         if (!impl->running.load()) {
             // 失败路径的 join 也必须在锁内，否则会和 stop() 的锁内 join 撞车。
             std::lock_guard<std::mutex> lock(impl->thread_mutex);
@@ -596,11 +709,13 @@ Status Server::listen_async() {
 }
 
 void Server::stop() {
-    if (!impl_) return;
+    // svr 可能为空：create() 早期失败的 Server 有 impl_ 但没有服务端对象，
+    // 这里解引用会崩（实测 SIGSEGV）。~Server 也走这条路径。
+    if (!impl_ || !impl_->svr) return;
     // 与 listen_async 一样：detach 之后 Impl 由监听线程的 shared_ptr 持有。
     std::shared_ptr<Impl> impl = impl_;
     impl->stopped = true;
-    impl->svr.stop();
+    impl->svr->stop();
 
     // 关键判定：handler 上下文（线程池 worker）里绝不能 join 监听线程，
     // 否则就是"worker 等监听线程、监听线程 join 所有 worker"的循环等待（实测死锁）。

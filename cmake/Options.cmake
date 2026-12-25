@@ -37,6 +37,18 @@ option(MYLIB_ENABLE_ML    "机器学习组件（sklearn→ONNX 表格模型推�
 option(MYLIB_ENABLE_NET   "网络组件（TCP/UDP，无三方依赖）" ON)
 option(MYLIB_ENABLE_SERIAL "串口组件（Windows COM / Linux termios，无三方依赖）" ON)
 option(MYLIB_ENABLE_HTTP  "HTTP 组件（客户端+服务端，封装 cpp-httplib）" ON)
+# TLS：httplib 定义 CPPHTTPLIB_OPENSSL_SUPPORT 后才有 https/wss 通道。
+# OpenSSL 不进 resources/（体积大且分平台 ABI），用 MYLIB_OPENSSL_ROOT 指本机安装：
+#   MinGW: msys2 ucrt64（pacman -S mingw-w64-ucrt-x86_64-openssl）
+#   MSVC : conda 的 Library 目录或官方 Win64 包
+#   Linux: 系统默认即可
+# 只影响**客户端侧**（https/wss）；HTTP/WS 服务端侧的 TLS 是后续工作（docs/15 §7）。
+option(MYLIB_ENABLE_HTTP_TLS "HTTP 组件启用 TLS（https/wss 客户端；需要 OpenSSL）" OFF)
+set(MYLIB_OPENSSL_ROOT "" CACHE PATH "OpenSSL 安装根目录（留空走 find_package 默认搜索）")
+if(MYLIB_ENABLE_HTTP_TLS AND NOT MYLIB_ENABLE_HTTP)
+    message(WARNING "MYLIB_ENABLE_HTTP_TLS=ON 但 HTTP 组件被关 —— TLS 开关随之关闭")
+    set(MYLIB_ENABLE_HTTP_TLS OFF CACHE BOOL "" FORCE)
+endif()
 option(MYLIB_ENABLE_IMAGE "图像组件（stb_image 解码/缩放/预处理，不依赖 OpenCV）" ON)
 option(MYLIB_ENABLE_CV    "图像组件（封装 OpenCV）"             OFF)
 
@@ -55,6 +67,11 @@ set(MYLIB_OPENCV_ROOT "" CACHE PATH "OpenCV 安装根目录（含 OpenCVConfig.c
 
 # 构建共享库而不是静态库（嵌入式默认静态）
 option(MYLIB_BUILD_SHARED "构建动态库" OFF)
+
+# Python 绑定（host-only 可选组件，研究/原型工作流用：t2 等 Python 环境里
+# 直接调同一套 C++ 实现）。需要 pip install pybind11；板端用不上（无 Python 运行时）。
+# 与 -fno-exceptions 互斥（pybind11 内部用 C++ 异常做错误传播）。
+option(MYLIB_ENABLE_PYTHON "Python 绑定模块（host-only；需 pip pybind11）" OFF)
 
 # 消毒器：空 / address（内存错误）/ undefined（未定义行为，trap 模式）/ thread（数据竞争）
 set(MYLIB_SANITIZE "" CACHE STRING "消毒器：留空 / address / undefined / thread")

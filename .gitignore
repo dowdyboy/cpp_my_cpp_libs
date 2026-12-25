@@ -25,6 +25,11 @@ resources/*.zip
 # 真实模型：体积大，用脚本或手动下载
 models/real/
 
+# Node 集成测试依赖（socket.io，供 tests/integration/socketio_fixture.js 用；
+# 不进仓库，测试机上 `cd tests/integration && npm install socket.io` 一次即可）
+tests/integration/node_modules/
+tests/integration/legacy/node_modules/
+
 # ---------------------------------------------------------------- 本机环境
 # 含 VM / 板子的账号密码，绝不进仓库
 scripts/vm-env.sh

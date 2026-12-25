@@ -260,7 +260,16 @@ MYTEST_CASE(http_stop_releases_port) {
 MYTEST_CASE(http_invalid_base_url) {
     CHECK_ERR(my::http::Client::create(client_opts("")));
     CHECK_ERR(my::http::Client::create(client_opts("ftp://127.0.0.1:21")));
+#ifdef MYLIB_HTTP_TLS
+    // TLS 构建：https 通过 create（惰性连接，此时并不真连）——不得报 Unsupported
+    {
+        auto r = my::http::Client::create(client_opts("https://127.0.0.1:443"));
+        CHECK_RESULT(r);
+        CHECK(r.value().valid());
+    }
+#else
     CHECK_ERR(my::http::Client::create(client_opts("https://127.0.0.1:443")));  // 未编译 TLS
+#endif
 }
 
 MYTEST_CASE(http_query_and_path_params) {

@@ -194,8 +194,8 @@ ctest --preset win-mingw -R "net_|http_" --output-on-failure
 
 | 需求 | 方案 |
 |---|---|
-| HTTPS | httplib + OpenSSL（或 mbedTLS），做成 `MYLIB_ENABLE_HTTP_TLS` 开关 |
-| WebSocket | httplib 自带 `WebSocket` 支持（同一头文件），需要时加 `my::http::WsServer/Client` |
+| ~~HTTPS~~ | ✅ **客户端 + 服务端都已完成**（0.1.11）：`-DMYLIB_ENABLE_HTTP_TLS=ON` + `MYLIB_OPENSSL_ROOT`（msys2 ucrt64 / conda Library / 官方包都行，find_package(OpenSSL)）。客户端：`https://` + `wss://`（ws/socketio），链校验与主机名校验都在（`ca_bundle` / `verify_hostname`）。服务端：`ServerOptions::cert_path` / `key_path` 启用 HTTPS（httplib 的 SSLServer 继承自 Server，用 `unique_ptr<Server>` 基类多态持有，虚析构安全），mTLS 可选（`client_ca_cert_file_path` / `client_ca_cert_dir_path`）。Windows 上 httplib 的 Schannel 根证书校验要链 `crypt32`（已处理）。见 [docs/15](15-实时通信-WebSocket与SocketIO.md) |
+| ~~WebSocket~~ | ✅ **已完成**（0.1.11）：`my::http::WsClient` + `Server::web_socket`（未做独立 WsServer 类——WS 握手与 HTTP 路由同端口同监听，挂在 Server 上才是对的抽象）；Socket.IO 客户端 `my::socketio` 也在其中。见 [docs/15](15-实时通信-WebSocket与SocketIO.md) |
 | 高并发/事件驱动 | 换 Asio standalone（接口不变，`my::net` 内部替换） |
 | 代理/重定向 | httplib 有 `set_proxy`/`set_follow_location`，按需暴露 |
 | ~~板端实测~~ | ✅ **已完成（2026-11-16）**：`net` / `http` 全部用例通过（当时 15/15、11/11；当前条数见 [test-counts](test-counts.md)）；`example_net` 36 ms、`example_http` 141 ms |

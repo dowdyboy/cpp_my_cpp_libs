@@ -1,5 +1,113 @@
 # 变更记录
 
+## 0.1.11（unreleased）—— WebSocket、Socket.IO 客户端、TLS（客户端侧）与 Python 绑定
+
+新增 `my::http` 的 WebSocket 扩展、`my::socketio` 客户端（对端：Node socket.io 服务）、
+TLS（客户端侧 https/wss）与可选的 Python 绑定模块。
+设计依据、线格式出处与测试策略见 [docs/15](docs/15-实时通信-WebSocket与SocketIO.md)。
+
+### 新能力
+
+1. **原生 WebSocket**（httplib 内置能力的薄封装，零新增依赖）：
+   * `Server::web_socket(path, handler)`：与 HTTP 路由同端口同监听（Upgrade 本来就是一次
+     HTTP 请求）；每连接一个 `WsSession`——`receive` 带超时语义（Timeout 后连接仍可用）、
+     `send_text`/`send_binary`、`close`、`request()` 可见握手 query/header（鉴权用）；
+   * `WsClient`：`create` 即完成 Upgrade 握手；文本/二进制、读超时、关闭语义；
+     `wss://` 在无 SSL 构建明确 `Unsupported`（fail-closed，不静默降级）。
+2. **Socket.IO 客户端**（`my::socketio::Client`，手写 EIO=4 + Socket.IO v5 协议层；
+   为什么不引三方库的对比见 docs/15 §2.2）：直连 WS 握手、CONNECT（含 auth 载荷）、
+   JSON 事件双向（`emit`/`emit_many`）、Engine.IO ping 自动应答（`2`→`3`、`2probe`→`3probe`）、
+   断连检测、手动/自动重连。接收线程单读者模型，`emit` 可与读并发。
+   * **P1：ack**——`emit_with_ack`（带 deadline；`disconnect()`/析构静默取消未完成 ack，
+     同 socket.io JS 语义；服务端→客户端的 ack 请求自动回空 ack，不挂服务端回调）；
+   * **P1：自动重连**——`auto_reconnect` + 指数退避（`reconnect_delay_ms` 起、×2、
+     `reconnect_max_backoff_ms` 封顶）+ 等量抖动；重连状态机跑在接收线程上（不 spawn
+     新线程，从根上避开 self-join / 旧 thread 对象 joinable 析构两类竞态），
+     `on_reconnecting(attempt)` 回调；重连成功后 `on_connect` 再次触发、sid 更新。
+   * **P2：二进制事件**——`emit_binary` / `on_binary`：BINARY_EVENT（单附件）
+     发送 + 接收（占位符重组），真 Node 服务双向对拍；
+   * **P2：带 ack 的二进制**——`emit_binary_with_ack`：服务端 BINARY_ACK
+     （`46<id>[...]` + 附件帧）重组后回调；带 ack 的**服务端**二进制事件也在
+     收齐附件后自动回空 ack（与文本 EVENT 的自动 ack 同语义，不挂服务端回调）；
+   * **P2：多 namespace**——`join`/`leave`/`namespace_connected`/`namespace_sid` +
+     `socket("/nsp")` 轻量视图（emit/on/ack/binary 全走该 namespace）；per-nsp 独立
+     handler/ack id/sid；重连自动 rejoin；真 Node 对拍（含重连重加入）；
+   * **P2：EIO=3 兼容**——`Options::eio_version=3`（默认 4）：两版文本帧编号相同
+     （open=0/ping=2/pong=3/message=4，engine.io-parser 2.x 源码核实），差异只有
+     握手 URL 的 EIO 参数 + 二进制附件帧——EIO=3 里每个附件是独立 EIO message 包、
+     帧首要带类型字节 0x04；对**真 socket.io v2.5.1**（tests/integration/legacy/）
+     双向对拍：文本/ack/namespace/二进制/二进制+ack 全过。
+3. **TLS（客户端 + 服务端）**：`MYLIB_ENABLE_HTTP_TLS=ON` + `MYLIB_OPENSSL_ROOT`
+   （OpenSSL 不进 resources/——体积大且分平台 ABI，msys2 ucrt64 / conda Library / 官方包均可）。
+   客户端：`https://` HTTP + `wss://`（WsClient/socketio）全链路，链校验与主机名校验都在
+   （`ca_bundle` / `verify_hostname`）。服务端：`ServerOptions::cert_path` / `key_path` 启用
+   HTTPS（httplib 的 SSLServer 继承自 Server，`unique_ptr<Server>` 基类多态持有，虚析构安全；
+   选项校验前移到 Impl 分配之前，失败不携带半初始化对象），mTLS 可选（`client_ca_cert_*`）。
+   Windows 上 httplib 的 Schannel 根证书校验需链 `crypt32`（已处理）。
+4. **Python 绑定（host-only 可选，`MYLIB_ENABLE_PYTHON=ON`）**：`my_cpp_libs` 模块
+   （pybind11，产物 `build/<preset>/py/`）——v2 暴露 `log`、`SocketioClient`（全
+   P0+P1+P2 API：文本/二进制/ack/多 namespace/EIO=3 选项）与 `SocketioNamespace`
+   （namespace 视图；持父客户端 Python 对象的强引用，GC 顺序安全——视图活着 ⇒
+   客户端活着）。JSON 边界用字符串、二进制用 bytes、失败抛 Python 异常、回调自动取
+   GIL。MinGW 下运行时 DLL 自动拷到模块目录（Python 3.8+ 不再搜 PATH）。研究/原型
+   工作流：t2 等 Python 环境里调同一套 C++ 实现。
+
+### 快速收尾（构建可用性）
+
+* **test_framework.hpp 的 include 命名空间污染修复**：`<io.h>`/`<unistd.h>` 移出
+  `namespace mytest`——老交叉工具链（gcc 9.3/glibc 2.31）上 `::write` 解析失败导致
+  linux-x64 交叉测试整组编不过的问题，根治（此前 Windows/aarch64 靠包含链侥幸躲过）。
+* **win-msvc 预设生成器** → `Visual Studio 17 2022`（本机 VS 2022；原 VS 2026 生成器
+  在本机报"找不到实例"）。
+* **linux-armv7 / armv7-static 预设**：`MYLIB_ARMV7_REAL_COMPILER=ON`（工具链新选项，
+  默认 OFF）——绕过 Xilinx SDK 启动器的 `-D` 引号剥离缺陷，改用真编译器 + PATH 加
+  SDK 的 `usr/bin`；选项开启但真编译器缺失时 configure 直接 FATAL_ERROR（fail-closed）。
+* `scripts/build-all.ps1` 六目标实测全过（含上述修复）。
+
+### 测试（+57 条，全仓 521 注册 / 523 ctest）
+
+* `ws` 套件 15 条：文本/二进制/1MB 大批量/Unicode 往返、客户端与服务端两侧读超时语义、
+  关闭语义、握手元数据、HTTP+WS 同服务器共存、并发连接、异常 handler 隔离、URL 校验；
+* `socketio` 套件 36 条：**自包含最小 EIO+SIO 服务端**（独立第二实现，双实现互拍，钉死
+  线格式/握手/ping-pong/断连/畸形帧/鉴权/并发/**ack 双向**/自动重连/**EIO=3 附件帧
+  0x04 前缀双向与畸形类型字节容错**）+ **真 Node socket.io 对拍 11 条**（v4：事件双向、
+  鉴权线格式、ack 线格式、10 秒 ping 存活、**二进制双向、多 namespace + 重连重加入、
+  二进制+ack**；v2.5.1 legacy 夹具：**文本/ack/namespace、二进制双向、二进制+ack**）；
+* `tls` 套件 6 条（仅 TLS 构建真跑，其余 SKIP）：https 客户端 + 自签 CA 链校验、
+  主机名校验开/关/无 CA 三路径、socket.io over wss 全链路（连接/事件/ack）、无 CA 拒绝、
+  **服务端 HTTPS 往返**、**HTTPS 服务器上的 wss**；
+* Node 夹具全部改为 **listen(0) + 实际上报端口**（调用方解析）——杜绝"上一个测试的
+  进程还没放掉端口"造成的 EADDRINUSE flake（实测过这种抖动）；
+* `python_smoke`（仅 `MYLIB_ENABLE_PYTHON=ON` 构建注册）：log + socketio wss 对真 Node
+  TLS 服务全链路（含 P2 二进制收发/二进制+ack/namespace）+ legacy socket.io v2.5.1 的
+  EIO=3 对拍（legacy 依赖缺失时该段 SKIP）；
+* 构建矩阵全绿：win-mingw / win-mingw-tls / win-msvc（ORT）/ win-ubsan
+  521/521（二进制口径；ctest 523 含 2 条守卫）；aarch64 / armv7（含测试）交叉
+  编译链接复验通过；win-py 未复跑（Python 绑定面未变，文本路径已由
+  `tls_socketio_wss` 覆盖）。`tests/integration/node_modules/`（含 `legacy/`）不进 git。
+
+### 顺带修复
+
+* `WsSession::request()` 的悬垂引用：三元表达式 `impl_ ? *impl_->req : Request{}` 的复合
+  类型规则会把真值分支也变成 prvalue（临时拷贝），返回的引用指向已销毁对象 → 调用方
+  读悬垂内存（实测 0xC0000005）。改为两分支皆左值 + 函数局部 static 空对象。
+* tests/CMakeLists：`socketio_node_` / `tls_` 加入 strict-skip 豁免（环境/构建决定跳过，
+  同 `serial_`——否则 ORT 构建下 `--fail-on-skip` 会把 SKIP 判成失败）。
+* **`MYLIB_TEST_INTEGRATION_DIR` 支持 configure 期覆盖**（tests/CMakeLists.txt）：socketio/TLS
+  的 Node 集成用例夹具路径原硬编码构建机源码目录——交叉编译产物部署到别的机器跑测试时
+  找不到夹具（11 条集成用例全 SKIP）。现在可 `-DMYLIB_TEST_INTEGRATION_DIR=<目标机路径>`
+  覆盖，缺省仍 = 源码目录（Windows 本机构建零影响）。实测：aarch64 交叉编译部署树莓派
+  （Debian 13 / glibc 2.41 / ARM GNU 14.2 工具链）全量 521 条 **502 过 / 19 环境性跳过 / 0 失败**，
+  含 11 条真 Node 对拍（socket.io 4.8.4 + legacy 2.5.1，node v20.19.2）。
+* **`Server::create()` 半初始化对象崩溃**：选项校验失败曾在 Impl 分配**之后**提前返回
+  （impl_ 在而 svr 空），失败对象的析构走 `~Server → stop() → svr->stop()` 空指针解引用
+  （实测 SIGSEGV）。校验前移到 make_shared 之前 + `stop()` 加空 svr 守卫 + SSLServer
+  构造失败路径 `svr.reset()`。
+* **集成夹具 `bin_ack` handler 参数形态不兼容**：只认 `(meta, buf, ack)`，客户端**无
+  meta** 发二进制+ack 时服务端收到 `(buf, ack)`，ack 落在第 2 位 → 永不应答（实测：
+  Python 冒烟 EIO=3 段超时）。三个夹具（socketio/https/legacy）已兼容两种形态；
+  C++ 测试此前只测带 meta 路径所以没暴露。
+
 ## 0.1.10（2026-11-22）—— DSP P0/P1：契约修复 + 复数基带/流式/重采样/分帧/测量
 
 这一版把 `assess/dsp-roadmap-2026-11-22.md` 的 P0（契约/正确性）与 P1（新能力）全部落地。

@@ -159,11 +159,23 @@ if(MYLIB_ENABLE_HTTP)
         if(WIN32)
             list(APPEND _http_link ws2_32)
         endif()
+        # ws.cpp / socketio.cpp 同样只在本组件 TU 里碰 httplib（socketio 甚至
+        # 只面对 my::http::WsClient，不 include httplib）
         mylib_add_component(http
-            SOURCES http/http.cpp
+            SOURCES http/http.cpp http/ws.cpp http/socketio.cpp
             LINK ${_http_link})
         target_link_libraries(mylib_http PRIVATE deps::httplib)
         target_compile_definitions(mylib_http PUBLIC MYLIB_ENABLE_HTTP_COMPONENT=1)
+        # TLS 构建标记：http.cpp/ws.cpp/socketio.cpp 与 test_tls.cpp 据此启用 SSL 路径
+        if(MYLIB_ENABLE_HTTP_TLS)
+            target_compile_definitions(mylib_http PUBLIC MYLIB_HTTP_TLS=1)
+            if(WIN32)
+                # httplib 的 Windows 根证书校验（CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE，
+                # 默认开）用 CryptoAPI 的 Cert* 系列函数，需要 crypt32.lib；httplib 是头文件库
+                # 不会自动链（和项目显式链 ws2_32 同理）。PUBLIC：静态库的下游链接时也要它。
+                target_link_libraries(mylib_http PUBLIC crypt32)
+            endif()
+        endif()
         list(APPEND MYLIB_TARGETS mylib_http)
     endif()
 endif()
@@ -275,3 +287,70 @@ target_include_directories(mylib_all INTERFACE
     $<INSTALL_INTERFACE:include>)
 
 set(MYLIB_EFFECTIVE_TARGETS "${MYLIB_TARGETS}" PARENT_SCOPE)
+
+# ---------------------------------------------------------------- Python 绑定（host-only 可选）
+# 不是"组件"：不进 MYLIB_TARGETS/SDK 安装表（板端没有 Python 运行时）。
+# 产物是 build/<preset>/py/my_cpp_libs.pyd(.so)，t2 里 PYTHONPATH 指过去即可 import。
+if(MYLIB_ENABLE_PYTHON)
+    if(MYLIB_NO_EXCEPTIONS)
+        message(WARNING "MYLIB_ENABLE_PYTHON=ON 与 MYLIB_NO_EXCEPTIONS=ON 互斥（pybind11 用 C++ 异常传播错误）—— 跳过绑定")
+    else()
+        find_package(Python 3 COMPONENTS Interpreter Development REQUIRED)
+        # pip 装的 pybind11 不在标准搜索路径里：用 Python 自己报出 cmake 目录
+        execute_process(
+            COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+            OUTPUT_VARIABLE _mylib_pybind11_cmakedir
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE _mylib_pybind11_rc)
+        if(NOT _mylib_pybind11_rc EQUAL 0)
+            message(FATAL_ERROR
+                "找不到 pybind11 的 CMake 配置（${Python_EXECUTABLE} -m pybind11 --cmakedir 失败）。\n"
+                "  先装：${Python_EXECUTABLE} -m pip install pybind11")
+        endif()
+        list(APPEND CMAKE_PREFIX_PATH "${_mylib_pybind11_cmakedir}")
+        find_package(pybind11 CONFIG REQUIRED)
+
+        pybind11_add_module(my_cpp_libs_py python/bindings.cpp)
+        target_link_libraries(my_cpp_libs_py PRIVATE mylib_log mylib_http)
+        target_compile_definitions(my_cpp_libs_py PRIVATE MYLIB_PY_VERSION="${PROJECT_VERSION}")
+        set_target_properties(my_cpp_libs_py PROPERTIES
+            OUTPUT_NAME "my_cpp_libs"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/py")
+        # Python 3.8+ 加载扩展模块的依赖**不再搜 PATH**（安全变更）：把 MinGW 运行时
+        # DLL 拷到模块目录（模块自身目录始终先搜；同 mylib_copy_runtime_dlls 的思路）。
+        # 注意：若同时开 MYLIB_ENABLE_HTTP_TLS 且用 MinGW，OpenSSL 的 DLL 也要一并
+        # 拷过来（或运行时 os.add_dll_directory）——该组合暂未验证。
+        if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+            get_filename_component(_mylib_gcc_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            set(_mylib_py_runtime_dlls
+                libgcc_s_seh-1.dll libwinpthread-1.dll libstdc++-6.dll)
+            # TLS 构建：OpenSSL 的 DLL 也要拷到模块目录（MinGW 的 OpenSSL 3 命名
+            # 形如 libssl-3-x64.dll / libcrypto-3-x64.dll，就在编译器同目录或
+            # MYLIB_OPENSSL_ROOT/bin 下）
+            if(MYLIB_ENABLE_HTTP_TLS)
+                foreach(_ocv_bin "${MYLIB_OPENSSL_ROOT}/bin" "${_mylib_gcc_bin}")
+                    if(EXISTS "${_ocv_bin}")
+                        file(GLOB _ssl_dlls "${_ocv_bin}/libssl*.dll" "${_ocv_bin}/libcrypto*.dll")
+                        list(APPEND _mylib_py_runtime_dlls ${_ssl_dlls})
+                    endif()
+                endforeach()
+            endif()
+            list(REMOVE_DUPLICATES _mylib_py_runtime_dlls)
+            foreach(_dll IN ITEMS ${_mylib_py_runtime_dlls})
+                if(EXISTS "${_dll}")
+                    add_custom_command(TARGET my_cpp_libs_py POST_BUILD
+                        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                                "${_dll}" "$<TARGET_FILE_DIR:my_cpp_libs_py>/")
+                elseif(EXISTS "${_mylib_gcc_bin}/${_dll}")
+                    add_custom_command(TARGET my_cpp_libs_py POST_BUILD
+                        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                                "${_mylib_gcc_bin}/${_dll}"
+                                "$<TARGET_FILE_DIR:my_cpp_libs_py>/")
+                endif()
+            endforeach()
+        endif()
+        message(STATUS "[py] Python 绑定: ${Python_EXECUTABLE} -> ${CMAKE_BINARY_DIR}/py")
+        # 传给 tests/CMakeLists（python_smoke 的 PYTHONPATH）
+        set(MYLIB_PYTHON_MODULE_DIR "${CMAKE_BINARY_DIR}/py" PARENT_SCOPE)
+    endif()
+endif()

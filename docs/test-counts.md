@@ -38,10 +38,13 @@
 | `net_server` | 8 |
 | `preprocess` | 28 |
 | `serial` | 19 |
+| `socketio` | 36 |
 | `thread` | 19 |
 | `time` | 11 |
+| `tls` | 6 |
+| `ws` | 15 |
 
-合计：**464** 条（`mylib_tests --list` 的去重计数；CTest 另加 2 条守卫）。
+合计：**521** 条（`mylib_tests --list` 的去重计数；CTest 另加 2 条守卫）。
 
 可选用例：`cv`（12 条）只在 `MYLIB_ENABLE_CV=ON` 时注册；`ml` 在没有推理后端时
 会整组 SKIP，但条数不变。

@@ -39,6 +39,18 @@
 #include <thread>
 #include <vector>
 
+// 信号处理器要用的底层 write:必须在**文件作用域**包含。
+// 以前这两个 include 写在下面 namespace mytest 内部,于是 POSIX 的 write()
+// 被声明成 mytest::write,宏里的 ::write 找不到——Windows 靠不带限定符的
+// _write 侥幸躲过,aarch64/新工具链靠"更早的包含链已经把 unistd.h 拉进来"
+// 躲过,只有 gcc 9.3/glibc 2.31 老交叉工具链上没有任何头先包含 unistd.h,
+// 污染才显形(linux-x64 交叉测试整组编译失败,2026-12 实测)。
+#if defined(_WIN32)
+#  include <io.h>
+#else
+#  include <unistd.h>
+#endif
+
 namespace mytest {
 
 struct Case {
@@ -116,11 +128,10 @@ inline bool near(double a, double b, double eps) {
 
 /// 信号处理器里只做 async-signal-safe 的事：用 write(2) 直接写 stderr，
 /// 不碰 stdio（fprintf 会在 stdio 锁上死锁，ctest 只能看到一个 300 s TIMEOUT）。
+/// 头文件在文件顶部已包含（见上面的说明：include 进命名空间会污染 ::write）。
 #if defined(_WIN32)
-#  include <io.h>
 #  define MYTEST_SIG_WRITE(fd, buf, n) _write((fd), (buf), static_cast<unsigned>(n))
 #else
-#  include <unistd.h>
 #  define MYTEST_SIG_WRITE(fd, buf, n) ::write((fd), (buf), (n))
 #endif
 

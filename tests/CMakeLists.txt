@@ -113,9 +113,18 @@ if(TARGET mylib_net)
 endif()
 
 if(TARGET mylib_http)
-    list(APPEND _test_sources test_http.cpp)
-    list(APPEND _test_suites http)
+    list(APPEND _test_sources test_http.cpp test_ws.cpp test_socketio.cpp test_tls.cpp)
+    list(APPEND _test_suites http ws socketio tls)
     list(APPEND _test_links mylib_http)
+    # socketio/TLS 的 Node 集成用例要 fixture 的绝对路径（ctest 工作目录是 build/）。
+    # 可configure期覆盖 MYLIB_TEST_INTEGRATION_DIR：把测试二进制部署到别的机器跑时
+    # （如交叉编译后上板），指向目标机上的 tests/integration；缺省 = 构建机源码目录。
+    if(DEFINED MYLIB_TEST_INTEGRATION_DIR AND NOT MYLIB_TEST_INTEGRATION_DIR STREQUAL "")
+        set(_mylib_integration_dir "${MYLIB_TEST_INTEGRATION_DIR}")
+    else()
+        set(_mylib_integration_dir "${PROJECT_SOURCE_DIR}/tests/integration")
+    endif()
+    list(APPEND _test_defs "MYLIB_TEST_INTEGRATION_DIR=\"${_mylib_integration_dir}\"")
 endif()
 
 if(TARGET mylib_image)
@@ -184,6 +193,9 @@ if(NOT MYLIB_NO_EXCEPTIONS)
     mylib_require_suite(net_server 8 mylib_net     test_net_server.cpp)
 endif()
 mylib_require_suite(http      25 mylib_http       test_http.cpp)
+mylib_require_suite(ws        12 mylib_http       test_ws.cpp)
+mylib_require_suite(socketio  31 mylib_http       test_socketio.cpp)
+mylib_require_suite(tls        6 mylib_http       test_tls.cpp)
 mylib_require_suite(image     24 mylib_image      test_image.cpp)
 mylib_require_suite(cv        11 mylib_cv         test_cv.cpp)
 
@@ -191,6 +203,19 @@ set(_min_suite_args "")
 foreach(_m ${_suite_minima})
     list(APPEND _min_suite_args "--min-suite=${_m}")
 endforeach()
+
+# -----------------------------------------------------------------------------
+# Python 绑定冒烟测试（仅 MYLIB_ENABLE_PYTHON=ON 时注册）
+# 脚本自己处理"node 不可用就 SKIP 那一段"；ctest 匹配 SMOKE 标记。
+# -----------------------------------------------------------------------------
+if(MYLIB_ENABLE_PYTHON AND DEFINED MYLIB_PYTHON_MODULE_DIR AND NOT MYLIB_CROSSCOMPILING)
+    add_test(NAME python_smoke
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/test_smoke.py")
+    set_tests_properties(python_smoke PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${MYLIB_PYTHON_MODULE_DIR}"
+        PASS_REGULAR_EXPRESSION "SMOKE"
+        TIMEOUT 120)
+endif()
 
 add_executable(mylib_tests ${_test_sources})
 target_link_libraries(mylib_tests PRIVATE ${_test_links} mylib_warnings mylib_sanitize)
@@ -244,7 +269,12 @@ endif()
 if(NOT CMAKE_CROSSCOMPILING)
     foreach(_name ${_case_names})
         set(_this_args "")
-        if(_strict_skip AND NOT _name MATCHES "^(serial_|infer_ncnn_)")
+        # 环境/构建决定跳过的用例族（不是"本该跑却静默跳过"）：
+    #   serial_        —— POSIX PTY 才有真收发
+    #   infer_ncnn_    —— 需要 ncnn 包
+    #   socketio_node_ —— 需要 node + socket.io 包
+    #   tls_           —— 需要 -DMYLIB_ENABLE_HTTP_TLS=ON 构建
+    if(_strict_skip AND NOT _name MATCHES "^(serial_|infer_ncnn_|socketio_node_|tls_)")
             list(APPEND _this_args --fail-on-skip)
         endif()
         add_test(NAME mylib_case_${_name} COMMAND mylib_tests --case=${_name}
